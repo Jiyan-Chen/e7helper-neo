@@ -12,6 +12,10 @@
 - 海外每人只能看最近 100 场：采一次后隔 `refresh_hours` 再采（每天重复采才能积累）；国服翻完的玩家也按这个间隔回来看第 1 页。
 没采过的、段位高的、离种子近的优先。每个服一个线程、各自限速，Ctrl+C（stop 事件）后安全退出，下次接着采。
 
+赛季结束后补采（B14j1）：排行榜已经清空，种子只剩推荐玩家，靠库里上次采过的玩家接着采；`priority="grade"` 让段位高的
+先采（他们最近 100 场里赛季末的对局最先被挤掉）；`shard=(i, k)` 让 k 个进程各采一份玩家，并行跑（海外接口一次 3–4 秒，
+单进程每分钟只有约 20 次请求）。
+
 补采（B14d1）：B14d1 之前存的对局没有开局行动条（`energyGauge`）。再采到这样的对局时用新的原始字段整行替换
 （视角可能换成另一方，段位列跟着换），算作「补」；翻页时「补」和「新」一样会让国服继续往前翻。
 `rta crawl --backfill`（`CrawlConfig.backfill`）开跑时把国服这些赛季的玩家都重置到第 1 页，整个赛季重翻一遍；
@@ -53,6 +57,8 @@ CREATE INDEX IF NOT EXISTS battles_server_season ON battles (server, season);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 """
 MAX_PLAYER_FAILS = 3
+LOCK_RETRIES = 5  # 写库遇到 database is locked 重试几次
+LOCK_WAIT = 2.0  # 第 n 次重试前等 n × 这么多秒
 DEFAULT_DB = Path(r"F:\e7helper-data\rta\crawl.sqlite")
 
 
@@ -87,6 +93,17 @@ class CrawlConfig:
     refresh_hours: float = 20.0  # 采过的玩家隔多久再看一次最新的对局
     max_errors: int = 10  # 连续出错几次就停（可能被限流了）
     backfill: bool = False  # 开跑时把能翻页的服（国服）这些赛季的玩家重置到第 1 页，整个赛季重翻一遍补开局行动条
+    # 先采谁（B14j1）："new" = 没采过的优先（滚雪球）；"grade" = 段位高的优先，同一段位里没采过的在前。赛季结束后补采用
+    # "grade"：海外每人只留最近 100 场，段位高的打得多，赛季末的对局最先被下个赛季的挤掉
+    priority: str = "new"
+    # (i, k)：只采玩家编号 % k == i 的（B14j1）。k 个进程并行采、各管一份；各自的 interval 设成 k 秒，合计还是每秒最多 1 次
+    shard: tuple[int, int] | None = None
+
+    def __post_init__(self) -> None:
+        if self.priority not in ("new", "grade"):
+            raise ValueError("priority 只能是 new / grade")
+        if self.shard is not None and not 0 <= self.shard[0] < self.shard[1]:
+            raise ValueError("shard 写成 (i, k)，0 ≤ i < k")
 
 
 @dataclass
@@ -184,33 +201,35 @@ class Crawler:
                 try:
                     rows = client.battles(job.nick_no, job.world, job.season, job.next_page if not job.done else 1)
                 except OfficialError as e:
-                    self._count_requests(conn, server, client.requests - before)
+                    self._retry(conn, stop, self._count_requests, server, client.requests - before)
                     stats.errors += 1
                     consecutive += 1
                     # 取不到的玩家（多半是 405）隔 refresh_hours 再试，失败 MAX_PLAYER_FAILS 次就不再采
-                    conn.execute("UPDATE players SET fails = fails + 1, done = 1, last_fetch = ? WHERE server=? AND "
-                                 "season=? AND nick_no=? AND world=?",
-                                 (self.now(), server, job.season, job.nick_no, job.world))
-                    conn.commit()
+                    self._retry(conn, stop, self._mark_failed, server, job)
                     log.debug("%s 玩家对局取不到：%s", server, e)
                     if consecutive >= cfg.max_errors:
                         stats.stopped = f"连续出错 {consecutive} 次（最后一次：{e}）"
                         break
                     continue
                 consecutive = 0
-                self._count_requests(conn, server, client.requests - before)
-                new, seen, filled, players = self._store(conn, server, job, rows)
+                # 每一步各自提交、各自重试：重试前回滚，所以重来一遍不会把对局数成「已有」
+                self._retry(conn, stop, self._count_requests, server, client.requests - before)
+                new, seen, filled, opponents = self._retry(conn, stop, self._store, server, job, rows)
                 stats.battles_new += new
                 stats.battles_seen += seen
                 stats.battles_filled += filled
-                stats.players_new += players
-                self._advance(conn, server, job, rows, new + filled)
+                stats.players_new += self._retry(conn, stop, self._enqueue, server, job.season, opponents)
+                self._retry(conn, stop, self._advance, server, job, rows, new + filled)
                 stats.requests = client.requests - start
                 if self.progress and stats.requests % self.progress_every == 0:
                     self.progress(stats)
         except OfficialError as e:
             stats.errors += 1
             stats.stopped = f"出错：{e}"
+        except sqlite3.OperationalError as e:
+            # 重试几次还是写不进去：说清楚停在哪，不让线程带着一段回溯悄悄死掉
+            stats.errors += 1
+            stats.stopped = f"采集库出错：{e}"
         finally:
             stats.requests = client.requests - start
             conn.close()
@@ -242,6 +261,24 @@ class Crawler:
             conn.close()
 
     # ---- 内部 ----
+    def _retry(self, conn: sqlite3.Connection, stop: threading.Event, fn: Callable, *args):
+        """写库的一步 fn(conn, *args)：几个进程（--shard）一起写同一个库时，别的进程占着写锁超过 busy_timeout
+        会报 database is locked（B14j1 第 2 轮里一个分片就这么停了）——回滚后等一会儿重试，试 LOCK_RETRIES 次。"""
+        for attempt in range(LOCK_RETRIES + 1):
+            try:
+                return fn(conn, *args)
+            except sqlite3.OperationalError as e:
+                if attempt == LOCK_RETRIES or not any(w in str(e) for w in ("locked", "busy")):
+                    raise
+                conn.rollback()
+                log.warning("采集库被占用，第 %d 次重试：%s", attempt + 1, e)
+                stop.wait(LOCK_WAIT * (attempt + 1))
+
+    def _mark_failed(self, conn: sqlite3.Connection, server: str, job: _Job) -> None:
+        conn.execute("UPDATE players SET fails = fails + 1, done = 1, last_fetch = ? WHERE server=? AND "
+                     "season=? AND nick_no=? AND world=?", (self.now(), server, job.season, job.nick_no, job.world))
+        conn.commit()
+
     def _seed(self, conn: sqlite3.Connection, client: OfficialClient, server: str, season: str) -> int:
         seeds = list(client.recommend())
         if server == "global":
@@ -270,16 +307,21 @@ class Crawler:
     def _next_job(self, conn: sqlite3.Connection, server: str, seasons: list[str]) -> _Job | None:
         stale = self.now() - self.config.refresh_hours * 3600
         marks = ",".join("?" * len(seasons))
+        order = ("grade_rank DESC, (last_fetch = 0) DESC, done ASC, depth ASC, added ASC" if self.config.priority == "grade"
+                 else "(last_fetch = 0) DESC, done ASC, grade_rank DESC, depth ASC, added ASC")
+        shard, shard_args = "", ()
+        if self.config.shard is not None:
+            shard, shard_args = " AND (CAST(nick_no AS INTEGER) % ?) = ?", (self.config.shard[1], self.config.shard[0])
         row = conn.execute(
             f"SELECT season, nick_no, world, depth, next_page, done, last_fetch FROM players "
-            f"WHERE server = ? AND season IN ({marks}) AND fails < ? AND (done = 0 OR last_fetch < ?) "
-            f"ORDER BY (last_fetch = 0) DESC, done ASC, grade_rank DESC, depth ASC, added ASC LIMIT 1",
-            (server, *seasons, MAX_PLAYER_FAILS, stale)).fetchone()
+            f"WHERE server = ? AND season IN ({marks}) AND fails < ? AND (done = 0 OR last_fetch < ?){shard} "
+            f"ORDER BY {order} LIMIT 1",
+            (server, *seasons, MAX_PLAYER_FAILS, stale, *shard_args)).fetchone()
         return _Job(*row) if row else None
 
     def _store(self, conn: sqlite3.Connection, server: str, job: _Job,
-               rows: list[dict]) -> tuple[int, int, int, int]:
-        """存一页对局 → (新, 已有, 已有但补上了开局行动条, 新入队的玩家)。"""
+               rows: list[dict]) -> tuple[int, int, int, list[tuple]]:
+        """存一页对局 → (新, 已有, 已有但补上了开局行动条, 要入队的对手)。对手由调用方另外 _enqueue。"""
         now, new, seen, filled = self.now(), 0, 0, 0
         opponents = []
         min_rank = grade_rank(self.config.min_grade)
@@ -305,12 +347,15 @@ class Crawler:
             # 只从这个赛季的对局扩展对手（国服往前翻会翻到以前的赛季，那时的对手这个赛季未必还在打）
             if raw.get("season_code", job.season) == job.season and grade_rank(grade) >= min_rank:
                 opponents.append((raw.get("matchPlayerNicknameno"), raw.get("enemy_world_code"), grade, job.depth + 1))
-        if rows and rows[0].get("grade_code"):
+        # 段位只按这个赛季最新的那场更新：自由赛季里段位是重置过的（传说也显示成大师 / 挑战者），
+        # 拿它盖掉的话「段位高的先采」的顺序就乱了，下个赛季接着用这批玩家时也分不出谁强（B14j1）
+        own = next((r for r in rows if r.get("grade_code") and r.get("season_code", job.season) == job.season), None)
+        if own:
             conn.execute("UPDATE players SET grade = ?, grade_rank = ? WHERE server=? AND season=? AND nick_no=? "
-                         "AND world=?", (rows[0]["grade_code"], grade_rank(rows[0]["grade_code"]), server, job.season,
+                         "AND world=?", (own["grade_code"], grade_rank(own["grade_code"]), server, job.season,
                                          job.nick_no, job.world))
         conn.commit()
-        return new, seen, filled, self._enqueue(conn, server, job.season, opponents)
+        return new, seen, filled, opponents
 
     def _advance(self, conn: sqlite3.Connection, server: str, job: _Job, rows: list[dict], new: int) -> None:
         """国服：这一页满了、全是这个赛季的、有新对局（含补上行动条的）、没到页数上限就继续往前翻；否则这个赛季翻完了。

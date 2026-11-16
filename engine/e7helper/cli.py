@@ -672,9 +672,13 @@ def rta_crawl(
     max_pages: Annotated[int, typer.Option("--max-pages", help="国服每名玩家最多往前翻几页")] = 10,
     refresh_hours: Annotated[float, typer.Option("--refresh-hours", help="采过的玩家隔多久再采")] = 20.0,
     backfill: Annotated[bool, typer.Option("--backfill", help="国服这些赛季的玩家从第 1 页重翻一遍，给旧对局补开局行动条")] = False,
+    priority: Annotated[str, typer.Option("--priority", help="先采谁：new = 没采过的优先；grade = 段位高的优先（赛季结束后补采用）")] = "new",
+    shard: Annotated[Optional[str], typer.Option("--shard", help="i/k：只采玩家编号 % k == i 的。k 个进程并行采时各管一份，--interval 各设成 k")] = None,
     db: Annotated[Optional[Path], typer.Option("--db", help="sqlite 路径，默认 F:\\e7helper-data\\rta\\crawl.sqlite（环境变量 E7_RTA_DB 可改）")] = None,
 ) -> None:
     """采集世界竞技场对局（开发用，给模型训练）。Ctrl+C 安全退出，下次接着采。"""
+    import re
+
     from e7helper.core.rta import rules
     from e7helper.core.rta.crawl import CrawlConfig, Crawler, ServerStats
 
@@ -682,9 +686,14 @@ def rta_crawl(
     if any(s not in ("cn", "global") for s in servers) or min_grade not in rules.GRADES:
         _fail("--server 只能是 cn / global / both；--min-grade 是 champion 这种段位代码")
         raise typer.Exit(2)
+    part = re.fullmatch(r"(\d+)/(\d+)", shard) if shard else None
+    if priority not in ("new", "grade") or (shard and (not part or not int(part[1]) < int(part[2]))):
+        _fail("--priority 只能是 new / grade；--shard 写成 0/3 这样（0 ≤ i < k）")
+        raise typer.Exit(2)
     config = CrawlConfig(servers=servers, seasons={s: list(season) for s in servers} if season else None,
                          min_grade=min_grade, interval=interval, max_requests=max_requests, daily_cap=daily_cap,
-                         max_pages=max_pages, refresh_hours=refresh_hours, backfill=backfill)
+                         max_pages=max_pages, refresh_hours=refresh_hours, backfill=backfill, priority=priority,
+                         shard=(int(part[1]), int(part[2])) if part else None)
     started = time.time()
 
     def progress(st: ServerStats) -> None:
@@ -774,8 +783,10 @@ def rta_dataset(
     until: Annotated[Optional[str], typer.Option("--until", help="只要这一天（UTC，含）以前的对局，例如 2026-10-23")] = None,
     season: Annotated[str, typer.Option("--season", help="赛季代码")] = "pvp_rta_ss21",
     servers: Annotated[str, typer.Option("--servers", help="用哪些服的对局（逗号分隔）；B14h 起只用海外")] = "global",
-    exclude: Annotated[str, typer.Option("--exclude", help="去掉含这些英雄的对局（编号 / 中文名，逗号分隔），例如刚出、还没养成的新英雄")] = "",
-    out: Annotated[Optional[Path], typer.Option("--out", "-o", help="快照路径，默认 datasets/<赛季>-<截止日>.npz")] = None,
+    exclude: Annotated[str, typer.Option("--exclude", help="去掉含这些英雄的对局（编号 / 中文名，逗号分隔），例如刚出、还没养成的新英雄；写成 英雄@2026-11-05 = 只去掉这一天（UTC）之前含她的")] = "",
+    extra: Annotated[Optional[list[str]], typer.Option("--extra", help="从别的赛季补对局（可多次）：赛季:英雄,英雄 = 只收那个赛季里含这些英雄的，例如 pvp_rta_ss21f:优芬妮（赛季末才出的英雄从自由赛季补）")] = None,
+    extra_until: Annotated[Optional[str], typer.Option("--extra-until", help="补的赛季只要这一天（UTC，含）以前的；--until 只管正式赛季")] = None,
+    out: Annotated[Optional[Path], typer.Option("--out", "-o", help="快照路径，默认 datasets/<赛季>-<截止日>.npz（有 --extra 时后面加 +<补的赛季>-<截止日>）")] = None,
     db: Annotated[Optional[Path], typer.Option("--db", help="采集库路径，默认 F:\\e7helper-data\\rta\\crawl.sqlite")] = None,
     show: Annotated[Optional[Path], typer.Option("--show", help="不建新的，只看这个快照的概况")] = None,
 ) -> None:
@@ -789,15 +800,41 @@ def rta_dataset(
     if not server_list or any(s not in rds.SERVERS for s in server_list):
         _fail(f"--servers 只能是 {', '.join(rds.SERVERS)}")
         raise typer.Exit(2)
-    # 刚出的英雄随包英雄数据里可能还没有，编号直接收
-    words = [w.strip() for w in exclude.replace("，", ",").split(",") if w.strip()]
-    excluded = [w for w in words if re.fullmatch(r"c\d+", w)]
-    excluded += _rta_codes(hero_db(), ",".join(w for w in words if w not in excluded))
+
+    def code_of(name: str) -> str:
+        # 刚出的英雄随包英雄数据里可能还没有，编号直接收
+        return name if re.fullmatch(r"c\d+", name) else _rta_codes(hero_db(), name)[0]
+
+    # 「英雄@日期」= 只去掉这一天之前含她的（B14j1）
+    excluded: list[str] = []
+    excluded_before: dict[str, str] = {}
+    for word in (w.strip() for w in exclude.replace("，", ",").split(",") if w.strip()):
+        name, _, day = (p.strip() for p in word.partition("@"))
+        code = code_of(name)
+        if not day:
+            excluded.append(code)
+        elif re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            excluded_before[code] = day
+        else:
+            _fail(f"--exclude 的日期要写成 2026-11-05 这样：{word}")
+            raise typer.Exit(2)
+    extras: dict[str, list[str]] = {}
+    for word in extra or []:
+        src, _, names = (p.strip() for p in word.replace("：", ":").partition(":"))
+        codes = [code_of(n.strip()) for n in names.replace("，", ",").split(",") if n.strip()]
+        if not src or not codes:
+            _fail(f"--extra 写成 赛季:英雄,英雄，例如 pvp_rta_ss21f:优芬妮：{word}")
+            raise typer.Exit(2)
+        extras.setdefault(src, []).extend(codes)
     if show:
         ds = rds.Dataset.load(show)
         path = show
     else:
-        path = out or rds.default_dir() / f"{season.removeprefix('pvp_rta_')}-{until or time.strftime('%Y-%m-%d')}.npz"
+        today = time.strftime("%Y-%m-%d")
+        stem = f"{season.removeprefix('pvp_rta_')}-{until or today}"
+        if extras:
+            stem += f"+{'+'.join(s.removeprefix('pvp_rta_') for s in extras)}-{extra_until or today}"
+        path = out or rds.default_dir() / f"{stem}.npz"
         last = [0.0]
 
         def progress(read: int, kept: int) -> None:
@@ -805,18 +842,29 @@ def rta_dataset(
                 last[0] = time.time()
                 console.print(f"[dim]{datetime.now():%H:%M:%S}[/] 已读 {read}，收下 {kept}")
 
-        ds = rds.build(db, season=season, until=until, servers=server_list, exclude=excluded, progress=progress)
+        try:
+            ds = rds.build(db, season=season, until=until, servers=server_list, exclude=excluded,
+                           exclude_before=excluded_before, extra=extras, extra_until=extra_until, progress=progress)
+        except ValueError as e:
+            _fail(str(e))
+            raise typer.Exit(2) from None
         ds.save(path)
     info = rds.summary(ds)
     meta = info["meta"]
     console.print(f"快照 {path}（{path.stat().st_size / 1e6:.1f} MB）：{meta['season']}，{meta['first_day']} ~ "
                   f"{meta['last_day']}，读 {meta['read']} 场、收下 {meta['kept']}，用时 {meta['seconds']} 秒")
-    console.print(f"服：{meta.get('servers', list(rds.SERVERS))} · 去掉含这些英雄的：{meta.get('exclude') or '无'}")
+    console.print(f"服：{meta.get('servers', list(rds.SERVERS))} · 去掉含这些英雄的：{meta.get('exclude') or '无'}"
+                  + (f" · 只去掉某天之前的：{meta['exclude_before']}" if meta.get("exclude_before") else ""))
+    if meta.get("extra"):
+        seen = {s: sum(days.values()) for s, days in meta["extra_seen"].items()}
+        span = " ~ ".join(meta["extra_days"]) if meta.get("extra_days") else "—"
+        console.print(f"从别的赛季补的：{meta['extra']}，{span}，收下 {meta['extra_kept']} 场"
+                      f"（那些赛季能用的一共 {seen} 场；按英雄挑过，[bold]不能拿来算选取率[/]）")
     console.print(f"去掉的：{meta['dropped']}")
     console.print(f"每服：{meta['per_server']} · 较低一方的段位：{info['grade_mix']}")
-    table = Table("份", "场数", "双方 ≥ 优胜者", "日期", "先手胜率", "每服")
+    table = Table("份", "场数", "其中补进来的", "双方 ≥ 优胜者", "日期（正式赛季）", "先手胜率", "每服")
     for name, s in info["splits"].items():
-        table.add_row(name, str(s["matches"]), str(s["champion_plus"]), f"{s['from']} ~ {s['to']}",
+        table.add_row(name, str(s["matches"]), str(s.get("extra", 0)), str(s["champion_plus"]), f"{s['from']} ~ {s['to']}",
                       f"{s['first_win_rate']:.2%}", str(s["per_server"]))
     console.print(table)
     console.print(f"英雄 {info['heroes']} 名，词表（训练集选过 ≥ 30 次）{info['vocab']} 名；开战规则 {info['rules']}")
@@ -1465,6 +1513,9 @@ def rta_herostats(
         stop.set()
         raise typer.Exit(130) from None
     console.print(f"完成：{counts}，请求 {client.requests} 次")
+    if counts["kept"]:
+        _warn(f"官方现在不给 {season} 的英雄分析（赛季结束后到下个赛季开始前接口返回 -10002）："
+              f"以前取到的 {counts['kept']} 条都留着没动" + ("，后面的没再试" if not counts["fetched"] else ""))
 
 
 @rta_app.command("speed")

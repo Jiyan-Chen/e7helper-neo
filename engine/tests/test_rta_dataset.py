@@ -78,6 +78,88 @@ def test_build_servers_and_exclude(tmp_path):
         rds.build(db, servers=["kr"], workers=1)
 
 
+def test_build_exclude_before(tmp_path):
+    """B14j1：新英雄只去掉某一天之前含她的对局（预禁 / 选人都算），这一天起的留下；别的对局不受影响。"""
+    db = tmp_path / "crawl.sqlite"
+    conn = connect(db)
+    new = ("c9999",) + MY[1:]
+    _insert(conn, "global", battle("g1", fmt="global", day="2026-11-01 10:00:00.0"))
+    _insert(conn, "global", battle("g2", fmt="global", my=new, day="2026-11-04 23:59:59.0"))
+    _insert(conn, "global", battle("g3", fmt="global", my=new, day="2026-11-05 00:00:00.0"))
+    _insert(conn, "global", battle("g4", fmt="global", prebans=(("c9999", "c3002"), ("c3001", "c3003")),
+                                   day="2026-11-02 10:00:00.0"))
+    _insert(conn, "global", battle("g5", fmt="global", my=new, day="2026-11-08 10:00:00.0"))
+    conn.commit()
+    conn.close()
+    ds = rds.build(db, servers=["global"], exclude_before={"c9999": "2026-11-05"}, workers=1)
+    assert len(ds) == 3 and ds.meta["dropped"] == {"含 c9999（2026-11-05 之前）": 2}
+    assert ds.meta["exclude_before"] == {"c9999": "2026-11-05"} and ds.meta["exclude"] == []
+    assert "c9999" in ds.codes
+    assert [ds.day_str(d) for d in ds.day] == ["2026-11-01", "2026-11-05", "2026-11-08"]
+    # 整名去掉的优先；日期格式不对直接报错
+    assert len(rds.build(db, servers=["global"], exclude=["c9999"], exclude_before={"c9999": "2026-11-05"},
+                         workers=1)) == 1
+    with pytest.raises(ValueError):
+        rds.build(db, servers=["global"], exclude_before={"c9999": "11-05"}, workers=1)
+
+
+def test_build_extra_season(tmp_path):
+    """B14j1：从别的赛季补对局——只收含指定英雄的；补进来的行 extra = 1、都在训练集，切分日期只看正式赛季。"""
+    db = tmp_path / "crawl.sqlite"
+    conn = connect(db)
+    new, free = ("c9999",) + MY[1:], "pvp_rta_ss21f"
+    for i, d in enumerate(["2026-10-01", "2026-10-10", "2026-10-17", "2026-10-23"]):
+        _insert(conn, "global", battle(f"g{i}", fmt="global", day=f"{d} 10:00:00.0"))
+    _insert(conn, "global", battle("gx", fmt="global", my=new, day="2026-10-20 10:00:00.0"))  # 正式赛季里零星的几场
+    _insert(conn, "global", battle("f1", fmt="global", season=free, my=new, day="2026-10-25 10:00:00.0"))
+    _insert(conn, "global", battle("f2", fmt="global", season=free, day="2026-10-25 11:00:00.0"))  # 不含她
+    _insert(conn, "global", battle("f3", fmt="global", season=free, day="2026-10-27 10:00:00.0",
+                                   prebans=(("c9999", "c3002"), ("c3001", "c3003"))))  # 预禁也算
+    _insert(conn, "global", battle("f4", fmt="global", season=free, my=new, day="2026-10-30 10:00:00.0"))  # 截止日之后
+    _insert(conn, "global", battle("f5", fmt="global", season=free, my=new, turn=0, day="2026-10-26 10:00:00.0"))
+    conn.commit()
+    conn.close()
+    ds = rds.build(db, servers=["global"], exclude_before={"c9999": "2026-10-24"}, extra={free: ["c9999"]},
+                   extra_until="2026-10-28", workers=1)
+    assert len(ds) == 6 and ds.meta["read"] == 10
+    assert [ds.day_str(d) for d in ds.day] == ["2026-10-01", "2026-10-10", "2026-10-17", "2026-10-23", "2026-10-25",
+                                               "2026-10-27"]
+    assert ds.extra.tolist() == [0, 0, 0, 0, 1, 1] and ds.extra.dtype == np.int8
+    assert ds.meta["dropped"] == {"含 c9999（2026-10-24 之前）": 1, f"{free}：0 回合": 1, f"{free}：不含 c9999": 1,
+                                  f"{free}：截止日之后": 1}
+    # 日期范围只看正式赛季；补进来的另记，带上那个赛季每天一共多少场（算选取率的分母）
+    assert ds.meta["first_day"] == "2026-10-01" and ds.meta["last_day"] == "2026-10-23"
+    assert ds.meta["extra"] == {free: ["c9999"]} and ds.meta["extra_until"] == "2026-10-28"
+    assert ds.meta["extra_kept"] == 2 and ds.meta["extra_days"] == ["2026-10-25", "2026-10-27"]
+    assert ds.meta["extra_seen"] == {free: {"2026-10-25": 2, "2026-10-27": 1}}
+    # 切分：测试 / 验证集还是正式赛季的最后几天，补进来的都在训练集
+    parts = ds.split(7, 7)
+    day = lambda rows: [ds.day_str(d) for d in ds.day[rows]]  # noqa: E731
+    assert day(parts["test"]) == ["2026-10-17", "2026-10-23"] and day(parts["val"]) == ["2026-10-10"]
+    assert day(parts["train"]) == ["2026-10-01", "2026-10-25", "2026-10-27"]
+    assert len(ds.split(0)["train"]) == 6
+    info = rds.summary(ds, min_picks=1)
+    assert info["splits"]["train"]["extra"] == 2 and info["splits"]["train"]["to"] == "2026-10-01"
+    assert info["splits"]["test"]["extra"] == 0
+    assert "c9999" in ds.vocab(parts["train"], min_picks=1).heroes
+    # 存取；旧快照（没有 extra）读出来全是 0
+    path = tmp_path / "s.npz"
+    ds.save(path)
+    assert (rds.Dataset.load(path).extra == ds.extra).all()
+    old = rds.Dataset(codes=ds.codes, rule_table=ds.rule_table, tokens=ds.tokens, grades=ds.grades, rule=ds.rule,
+                      server=ds.server, day=ds.day, first_wins=ds.first_wins, turns=ds.turns)
+    assert not old.extra.any() and day(old.split(7, 7)["test"]) == ["2026-10-23", "2026-10-25", "2026-10-27"]
+    # 不给 extra 时和以前一样：别的赛季不读
+    plain = rds.build(db, servers=["global"], workers=1)
+    assert len(plain) == 5 and "extra" not in plain.meta and not plain.extra.any()
+    # 写错的：补的赛季就是正式赛季、没给英雄、同一名英雄又在 exclude 里
+    for bad in ({"pvp_rta_ss21": ["c9999"]}, {free: []}):
+        with pytest.raises(ValueError):
+            rds.build(db, servers=["global"], extra=bad, workers=1)
+    with pytest.raises(ValueError):
+        rds.build(db, servers=["global"], exclude=["c9999"], extra={free: ["c9999"]}, workers=1)
+
+
 def test_save_load_roundtrip(built, tmp_path):
     path = tmp_path / "ds.npz"
     built.save(path)

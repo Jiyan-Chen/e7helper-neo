@@ -1,6 +1,6 @@
 # HANDOFF
 
-> 新会话从这里读起。上次更新：2026-11-13（B14i 立项：后禁头 + 后禁后单独参数，拆成 B14i1 / B14i2，还没开工；之前：B14g2 已通过，发布 0.4.0-beta.2 测试版带上 3% 修正）
+> 新会话从这里读起。上次更新：2026-11-16（B14j1 已通过：ss21 采全 + 新英雄核对 + 训练用快照；下一块 B14j2 重训 + 换随包模型。之前：B14i 立项还没开工，排在 B14j2 后面）
 
 ## 当前进度
 - **B01 骨架 + 模块契约 + MuMu 设备层**：✅ 已通过，记录见 [reviews/B01.md](reviews/B01.md)。
@@ -77,7 +77,15 @@
   - audit：推荐第一名冷门 0.0%；advise p95 4.00 s（B14h 3.60 s；同机交替计时 3.77 → 4.56 s）；自对弈 ≥ 90% 的 1 局（门槛第一次过）；高估修正常数不改（混合后最接近 1.25%，误差差得很少）。
   - 全量 `1209 passed, 9 skipped`；训练 / 导出 32 个；前端 60 个；`rta model --check` 通过。冻结引擎冒烟测试在发 0.4.0-beta.2 时跑了，全过。
 - **发布 0.4.0-beta.2（测试版）**（2026-11-08，B14g2 之后用户要求；见「打包」）：B14g2 提交 `7a3947c`、版本号 `5b72391`、标签 `v0.4.0-beta.2`，GitHub 预发布（0.3.0 仍是 Latest）。正式版 0.3.x 不带 RTA，没动。
-- 下一块：**B14i1 RTA：后禁头 + 后禁后单独参数（模型）**（2026-11-13 立项，还没开工，见下面「下一块」），之后 B14i2（搜索接入 + 换随包模型）。B14f（画面识别）什么时候开工等用户说；B14d2（站位 / 快速分析 / 英雄统计）往后放，等 ss22 赛季更新、数据重采后再做（用户意见）。
+- **B14j1 RTA：ss21 收尾采集 + 新英雄核对（数据）**：✅ 已通过（2026-11-16，审核两轮），记录见 [reviews/B14j1.md](reviews/B14j1.md)。用户：「新赛季开始了，着手更新模型」——查下来是 ss21 结束、ss22 还没开，现在是赛季间的自由赛季。
+  - 赛季：ss21 在 11-14 02:59（UTC）结束，自由赛季 `pvp_rta_ss21f` 11-14 03:33 起（按前三个赛季约 4 周）；赛季列表里写的「11-14 0 点」不是 UTC。
+  - 用户意见：只补齐 ss21，自由赛季数据质量偏低不用；**例外：优芬妮用自由赛季里含她的对局**（她 11-05 上线 3 分钟后就不在 RTA 里了，ss21 只有 3 场）；**现在先训一版**（B14j2），优芬妮数据多了再训（B14j3）；**优芬妮进默认英雄池**（「体感是一张非常强的卡」）；茉萝只去掉上线当天、B14j2 新旧比较的做法按我的建议。
+  - 采集：两轮共约 2.8 万次请求。国际服 ss21 115.2 万 → **160.7 万场**（第 1 轮缺最后 12 小时，是因为官方每天只放到 15:00 UTC，第 2 轮补上）；自由赛季第一天 10,472 场；玩家 13,953 名。
+  - 新英雄：茉萝被选 7.7 万次，上线当天上场胜率 41.2%、之后每天 44–47%、配装稳定 → 进模型，只去掉 10-29；优芬妮自由赛季第一天被选 4,826 次（选取率 47.8%，第 3）、上场胜率 57.1%（按我方 / 对方拆开约 56.3%）→ 并入含她的 5,070 场。
+  - 训练用快照 **`F:\e7helper-data\rta\datasets\ss21-2026-11-14+ss21f-2026-11-14.npz`**（157.9 万场 = 正式赛季 157.4 万 + 自由赛季里含优芬妮的 5,070 场；补进来的都在训练集，验证 / 测试是 ss21 最后 14 天）。
+  - 代码：采集器段位优先 / 分片 / 写库重试、自由赛季不盖玩家段位；快照 `--exclude 英雄@日期`、`--extra 赛季:英雄`；`rta herostats` 官方关了不盖掉旧数据；`tools/rta_crawl_shards.ps1`；随包英雄数据更新。
+  - 全量 `1215 passed, 9 skipped`。
+- 下一块：**B14j2 RTA：ss21 完整版重训 + 换随包模型**（见下面「下一块」），之后 B14i1 / B14i2（后禁头 + 后禁后单独参数，2026-11-13 立项、还没开工，改用新快照、和 B14j2 比）、B14j3（优芬妮数据多了以后重训，什么时候做和用户定）。**自由赛季期间要隔一两天采一轮国际服**（`engine/tools/rta_crawl_shards.ps1`，每次先问用户），不然优芬妮的对局会被挤掉。B14f（画面识别）什么时候开工等用户说；B14d2（站位 / 快速分析 / 英雄统计）往后放，等 ss22 赛季更新、数据重采后再做（用户意见）。
 
 ## 已有能力
 ### 设备（B01）
@@ -370,9 +378,20 @@
 - 开发工具：`tools/rta_trust.py` 按先动混合（`--no-mix` 对照）。
 - 测试：`test_rta_search.py` 加 8 个（`rta_fakes.FakeModel(gap=)` 三头假模型）、`test_rta_speed.py`（`ids_first_probs`、`annotate`）、`test_rta_api.py`（先动概率由带速度表的推荐器给）；前端 `rta.test.ts` 加 3 个。
 
+### RTA 赛季末补采 / 自由赛季数据（B14j1，详见 reviews/B14j1.md）
+- 采集器 `crawl.py`：
+  - `CrawlConfig.priority`（`"new"` 默认 = 没采过的优先；`"grade"` = 段位高的先采，同一段位里没采过的在前）、`shard=(i, k)`（只采玩家编号 % k == i 的）；CLI `rta crawl --priority grade --shard i/k`，k 个进程各 `--interval k`，合计还是每秒最多 1 次。
+  - 玩家的段位只按**这个赛季**最新的那场更新（自由赛季段位是重置过的）。
+  - 写库的每一步遇到 `database is locked` / `busy` 回滚后重试（`Crawler._retry`，`LOCK_RETRIES = 5`、`LOCK_WAIT = 2` 秒递增），还不行就停下、汇总行写「采集库出错：…」。`_store` 返回要入队的对手，调用方另外 `_enqueue`。
+- `engine/tools/rta_crawl_shards.ps1 [-Shards 3] [-RefreshHours 12] [-Season pvp_rta_ss21] [-MaxRequests 0]`：k 个分片 + 不分片收尾 + 打印汇总行，日志 `F:\e7helper-data\rta\logs\crawl-<时间>-<i>.log`。一轮约 1.4 万次请求、5 小时。**每次先问用户**。
+- 快照 `dataset.build`：`exclude_before={编号: 日期}`（CLI `--exclude 英雄@2026-10-30`：只去掉这一天之前含她的）；`extra={赛季: [编号]}` + `extra_until`（CLI `--extra pvp_rta_ss21f:优芬妮 --extra-until <日期>`：从别的赛季只并入含这些英雄的对局）。`Dataset.extra`（[N] int8，1 = 补进来的，旧快照读出来全 0）；`split()` 的日期只看正式赛季的行，补进来的都在训练集；`meta` 的 `extra_seen`（那个赛季每天一共多少场：算选取率的分母）、`extra_kept`、`extra_days`；`summary` 每份多 `extra`。默认文件名 `<赛季>-<截止日>+<补的赛季>-<截止日>.npz`。
+- `rta herostats`：官方这个赛季没数据（-10002）时，以前取到过的留着不盖（计数 `kept`），连续 `CLOSED_AFTER = 10` 条就停并提示。
+- 测试：`test_rta_crawl.py`（段位优先 + 分片、自由赛季不盖段位、写库重试）、`test_rta_dataset.py`（`exclude_before`、`extra`）、`test_rta_herostats.py`（官方关了）。
+- 临时分析脚本（不进 git）在 `F:\e7helper-data\rta\analysis\2026-11-14\`：`newhero.py`（新英雄按天 / 按上线天数 / 按段位的核对，`--season pvp_rta_ss21f` 看自由赛季）、`myside.py`（按采集到的玩家这一方 / 对手这一方拆开算胜率，自由赛季要用它）、`check_snapshot.py`、`queue_state.py`、`lag_check.py` 等。
+
 ### 模块与 CLI（B01，B03 / B08 更新）
 - 模块：继承 `TaskModule` / `AssistantModule`，放到 `e7helper/modules/<id>/` 就会被自动发现。参考 `modules/hello/`。
-- CLI：`doctor`、`bench`、`screenshot`、`tap`、`modules`、`run <id> [-c JSON] [-t 超时]`（经 runtime）、`scene [-f 图片] [--dismiss] [--watch]`、`capture`（新增 `--tap`）、`match`、`ocr`、`serve`（B08）、`heroes [词] [--update [--bundled]]`（B13）、`rta probe|crawl|report`（B14a，子命令组）、`rta dataset|train|eval|export|model|predict|sim|watch`（B14b）、`rta advise|preban|priors|audit`（B14c）、`rta first|herostats|speed`、`rta crawl --backfill`（B14d1）、`rta train --with-grades --no-first`、`rta predict --dir --first-prob`（B14g1）；`rta advise` / `sim` 按先动概率混合、打印先动时 / 后动时（B14g2）。
+- CLI：`doctor`、`bench`、`screenshot`、`tap`、`modules`、`run <id> [-c JSON] [-t 超时]`（经 runtime）、`scene [-f 图片] [--dismiss] [--watch]`、`capture`（新增 `--tap`）、`match`、`ocr`、`serve`（B08）、`heroes [词] [--update [--bundled]]`（B13）、`rta probe|crawl|report`（B14a，子命令组）、`rta dataset|train|eval|export|model|predict|sim|watch`（B14b）、`rta advise|preban|priors|audit`（B14c）、`rta first|herostats|speed`、`rta crawl --backfill`（B14d1）、`rta train --with-grades --no-first`、`rta predict --dir --first-prob`（B14g1）；`rta advise` / `sim` 按先动概率混合、打印先动时 / 后动时（B14g2）；`rta crawl --priority --shard`、`rta dataset --exclude 英雄@日期 --extra 赛季:英雄 --extra-until`（B14j1）。
 
 ## 关键决策
 - 基准分辨率 1600×900。本机 MuMu 已经是 1600×900（平板模式 tablet.2）。
@@ -501,10 +520,26 @@
 - B14i（2026-11-13 立项，还没开工）：
   - 用户问「BP 模型后续怎么优化」「技能信息能不能用」，在国际服 ss21 快照上逐项实测后，**用户选「后禁头 + 后禁后单独参数」立成下一块**；
   - 拆成 B14i1（模型）/ B14i2（搜索接入 + 换随包模型）是我照 B14g 的先例定的，开工时和用户确认；
-  - 这次量过、收益小或没用的方向（技能特征、完整出手顺序、玩家实力去混淆）见「下一块」里的表，以后别重复量。
+  - 这次量过、收益小或没用的方向（技能特征、完整出手顺序、玩家实力去混淆）见「之后：B14i1」里的表，以后别重复量。
 
-## 下一块：B14i1 RTA：后禁头 + 后禁后单独参数（模型）
-范围和验收在 ROADMAP 的 B14i1 / B14i2 两行。2026-11-13 立项，**还没开工**；开工时先细化方案、和用户确认再动手。之后是 B14i2（搜索接入 + 换随包模型）；B14f、B14d2、B15+ 照旧排在后面（见下面两节）。
+- B14j（2026-11-14 ~ 11-16，赛季交替）：
+  - 「新赛季开始了」其实是 ss21 结束、进了自由赛季：先查官方赛季列表 / 排行榜 / 最近对局再定做什么；
+  - **自由赛季的数据默认不采不用**（质量偏低）；赛季末才出、正式赛季里没数据的新英雄（这次是优芬妮）用自由赛季里含她的对局补（`--extra`），按英雄挑过的对局不能算选取率；
+  - 新英雄进模型的条件（我定的、用户认可）：数量 = 全量训练集被选 ≥ 1000 次；质量 = 过了上线头几天、上场胜率和配装不再明显变化，明显不同的那几天只去掉含她的对局（`--exclude 英雄@日期`）；
+  - 用户体感很强的新英雄可以直接进默认英雄池（优芬妮，B14j2 落实）；
+  - 拆成 B14j1（数据）/ B14j2（重训）/ B14j3（新英雄数据多了再训）是我定的、用户同意；用户要「现在先训一版」，不等数据稳定。
+
+## 下一块：B14j2 RTA：ss21 完整版重训 + 换随包模型
+范围和验收在 ROADMAP 的 B14j2 一行；注意事项在 [reviews/B14j1.md](reviews/B14j1.md)「已知问题 / 留给后面的 › B14j2（重训）要注意的」（7 条），开工先读。按下面「重训流程」做，和以前不一样的地方：
+- **快照已经建好**：`F:\e7helper-data\rta\datasets\ss21-2026-11-14+ss21f-2026-11-14.npz`（`datasets\` 里最新的，不带 `-d` 的命令都用它）。不用再采集；要不要先采一轮自由赛季、把优芬妮的数据加多，开工时问用户（加了就要重建快照）。
+- **新旧比较**（用户同意）：新的切分模型（训练 ≤ 10-31）和现在的随包模型（B14g1，数据到 11-01）在测试段 11-08 ~ 11-14 上比，分「全部 / 不含茉萝和优芬妮」两个子集（旧模型没见过茉萝）；`tools/rta_holdout.py` 现在只收一天，要改成收一段日期。切分模型的测试指标也按含 / 不含茉萝分开报（她在切分训练集里只有 10-30、10-31 两天）。
+- **priors / 默认英雄池**：`rta priors` 只按正式赛季的行（`ds.extra == 0`）数被选次数；**优芬妮进默认英雄池**（用户意见）——默认英雄池是主模型被选最多的 60 名，她只有自由赛季一天的次数，直接数排不进去，办法自己定（比如按自由赛季选取率折算、或者给默认英雄池加「必选」名单），写进审核记录。
+- **速度表**：官方英雄分析赛季间关了（**别跑 `rta herostats`**），`rta speed` 只能用库里 11-03 的能力值快照，茉萝、优芬妮没有直方图 → 用开局行动条反推各一份（`speed.implied_speeds` / `fit_tails` 那一套）：茉萝先动 61%、平均行动条 97，用 11-07 以后的对局；优芬妮先动 0.2%、平均 62，自由赛季段位是重置过的，不分段位只合成一份。照「所有英雄合计」算会把茉萝算慢、优芬妮算快。
+- 训练 / 导出照旧在 GPU 环境（「坑」里 B14g1 那条：`.claude/worktrees/b14b-rta-winrate-model-2f2020/engine/.venv-rocm/`）。run 起名 `b14j-…`。
+- 随包模型换上以后，RTA 助手里应该能选茉萝和优芬妮了（「只放模型里的英雄」）；前端测试、`rta model --check`、全量 pytest。冻结引擎冒烟测试 / 发版按用户要求。
+
+## 之后：B14i1 RTA：后禁头 + 后禁后单独参数（模型）
+范围和验收在 ROADMAP 的 B14i1 / B14i2 两行。2026-11-13 立项，**还没开工**，排在 B14j2 后面（改用 B14j2 的新快照、和 B14j2 的模型比，开工时和用户确认）；开工时先细化方案、和用户确认再动手。之后是 B14i2（搜索接入 + 换随包模型）；B14f、B14d2、B15+ 照旧排在后面（见下面两节）。
 
 ### 为什么做（2026-11-13 实测）
 数据：国际服 ss21 快照 `ss21-2026-11-01.npz`（107.6 万场），切分和项目一致（训练 ≤ 10-18、验证 10-19 ~ 10-25、测试 10-26 ~ 11-01 共 173,850 场）。
@@ -606,12 +641,12 @@ ROADMAP：助手模块 `rta_draft` 读帧自动跟随——阶段、双方段位
 
 ## 重训流程（B14h 按这个跑了一遍；新赛季、新英雄养成后照做）
 开采集前先问用户。路径都在 `F:\e7helper-data\rta\`，训练用 GPU 环境（见「坑」里 RTA 模型训练那条）。
-1. 采集：`rta crawl --server global`（国际服每人只有最近 100 场，B14h 一次约 8 小时、1.2 万次请求）；`rta herostats -s global`（约 35 分钟）。
-2. 快照：按天数一下场数，最后一天不完整就用 `--until` 截掉；`rta dataset --servers global --exclude <还没养成的新英雄> --until <日期>`。
+1. 采集：`powershell -ExecutionPolicy Bypass -File tools/rta_crawl_shards.ps1`（B14j1 起；三个分片段位高的先采 + 收尾，一轮约 1.4 万次请求、5 小时；单进程 `rta crawl --server global` 要 8 小时）。国际服每人只有最近 100 场。**官方每天只放到 15:00（UTC）为止、第二天才放出来**：要哪天的数据就等到第二天再采。`rta herostats -s global`（约 35 分钟）——**赛季间官方英雄分析是关的**，只能在赛季中跑。
+2. 快照：按天数一下场数，最后一天不完整就用 `--until` 截掉；`rta dataset --servers global --exclude <还没养成的新英雄，或 英雄@日期 只去掉头几天> --until <日期>`；赛季末才出的新英雄从自由赛季补：`--extra pvp_rta_ss21f:<英雄> --extra-until <日期>`（B14j1）。新英雄先用 `analysis\2026-11-14\newhero.py` 核对（自由赛季的胜率用 `myside.py` 拆开看）。
 3. 切分训练 `rta train -m hybrid --d 128 --layers 3 --lambda 1 --epochs 30` + 对照 `-m fm --k 16`；`rta eval` 和上一版的模型比（**先复制上一版的 run 再评估**，见「坑」）。
 4. 全量 `--full --calibration-from <切分 run> --epochs <最佳轮>`；`rta export <全量 run> --metrics-from <切分 run>`、`rta export <切分 run> --out assets/data/rta/second`。
-5. 新旧主模型的直接比较：另建一份含最后一天的快照放到 `holdout\`，取那一天：`python -m uv run python tools/rta_holdout.py <留出快照> --day <日期> --train <训练快照> --model <新模型目录> --model assets/data/rta`（B14g1 起是脚本）；先动 / 后动差按阵容看 `tools/rta_first_gap.py`。B14g1 起训练默认三个胜率头、不看段位（快照段位是赛后的，**别再加进胜率模型**）。
-6. `rta priors`、`tools/rta_trust.py`（B14g2 起按先动混合）、`rta audit`（机器空闲时跑，计时要和上一版同机对比；B14g2 写了个交替计时的临时脚本，没进仓库）、`rta speed`、`rta model --check`；全量单元测试放后台。默认英雄池（被选最多的 60 名，B14e2）跟着新的 priors / 主模型自动变，不用管；存过英雄池的玩家里新模型没有的英雄会被跳过。
+5. 新旧主模型的直接比较（赛季已经结束、没有「后一天」时，改成新切分模型和旧随包模型在测试段上比，B14j2 的做法）：另建一份含最后一天的快照放到 `holdout\`，取那一天：`python -m uv run python tools/rta_holdout.py <留出快照> --day <日期> --train <训练快照> --model <新模型目录> --model assets/data/rta`（B14g1 起是脚本）；先动 / 后动差按阵容看 `tools/rta_first_gap.py`。B14g1 起训练默认三个胜率头、不看段位（快照段位是赛后的，**别再加进胜率模型**）。
+6. `rta priors`（快照里有 `--extra` 补进来的对局时只按正式赛季的行数，B14j2 起）、`tools/rta_trust.py`（B14g2 起按先动混合）、`rta audit`（机器空闲时跑，计时要和上一版同机对比；B14g2 写了个交替计时的临时脚本，没进仓库）、`rta speed`、`rta model --check`；全量单元测试放后台。默认英雄池（被选最多的 60 名，B14e2）跟着新的 priors / 主模型自动变，不用管；存过英雄池的玩家里新模型没有的英雄会被跳过。
 7. 冻结引擎重新打包时带上新的 `assets/data/rta/`。
 
 ## 坑
@@ -744,6 +779,14 @@ ROADMAP：助手模块 `rta_draft` 读帧自动跟随——阶段、双方段位
   - 先动概率的计算放进搜索后，第一次跑 advise 4.7–5 秒、多数截断：大头是 `team_log` 的 [B, m, K] 大数组和赫尔赛蒂限速分档。搜索里用 `speed.FAST`；评估（`rta eval` / `rta_holdout`）用默认精度，B14g1 的指标才能复现。
   - Python 读写源码（`open` 默认文本模式）会把工作区的 CRLF 改成 LF（git 提示 LF will be replaced by CRLF），提交时 autocrlf 会统一，diff 正常。heredoc 里的 `\n`、`\\` 转义容易被吃掉：改 TS / 带反斜杠的文本用 Edit 工具，或先把脚本写成文件再跑。
   - 浏览器面板里点英雄网格时，上一次点击的重渲染还没完成就点下一名，可能填进下一个格子（预禁时我方第 2 名填到了对方第 1 格）：每次点完等 0.5 秒再看。
+- **B14j1 的几个坑**：
+  - **官方战绩站按天放数据**：每天只放到 15:00（UTC，= 韩国 0 点）为止，当天晚些时候才放出来（截止后 3.5 – 14 小时之间）。当天采只能采到前一天 15:00 以前的；第 1 轮就因此漏了 ss21 最后 12 小时。看「最晚的对局」是不是正好停在 14:59 就知道。
+  - **赛季结束后**：官方英雄分析（`getHeroAnalysis`）全返回 -10002，ss22 开赛前别跑 `rta herostats`（现在不会盖掉旧数据，但也取不到）；排行榜会清空一阵（这次后来 ss21 的又出来了），新赛季没有种子要用上赛季的玩家；赛季列表的结束时间不是 UTC（写 11-14 0 点，实际 02:59 UTC 结束）。
+  - **自由赛季段位是重置过的**：传说 / 王者显示成金牌 / 大师；采集到的玩家这一方平均胜率 57%（强弱混排），英雄胜率要按「我方 / 对方」拆开看（`myside.py`）。采集器已经不拿它盖玩家段位。
+  - **几个进程同时写采集库会 `database is locked`**（库在机械硬盘上，写锁偶尔占很久）：采集器已加回滚重试。以前的毛病是线程带着回溯退出、进程照样返回 0，只看退出码看不出来——看汇总行。
+  - **新赛季刚上线的英雄可能马上被关在 RTA 外**（优芬妮 11-05 上线 3 分钟后就没了，自由赛季才放出来）：核对新英雄先看每天有没有。
+  - **Windows PowerShell 5.1（`powershell -File`）读没有 BOM 的 UTF-8 脚本会把中文读乱**，`*>` 重定向写出来的是 UTF-16：`.ps1` 存成带 BOM 的 UTF-8，日志用 `Start-Process -RedirectStandardOutput`（`rta_crawl_shards.ps1` 已经这样写）。
+  - 临时脚本别起和标准库同名的文件名（`analysis\2026-11-14\` 里原来有个 `queue.py`，同目录的脚本一用 `ProcessPoolExecutor` 就导入了它）。
 - **全量单元测试约 23 分钟**：别用 `timeout 900` 之类包着跑（B14d1 被它中途杀掉过），放后台跑、等通知。
 - **桌面版窗口默认 1280×800**（`tauri.conf.json`），最窄 1100（`App.tsx` 的 `min-w-[1100px]`）：新页面按这两个尺寸核对（浏览器面板 `resize_window`），别只看 1440×900（B14e1 一开始就是只看了大尺寸）。
 - **浏览器面板里 radix 下拉框（`Select`）点不中选项**（B14e1，面板隐藏时尤其明显）：按坐标、按元素引用、按键盘都不稳。用脚本派发 `pointerdown` / `pointerup`（`pointerType: "mouse"`）先打开触发器，等 0.4 秒，再对选项派发同样的事件。普通按钮直接 `click()` 就行。

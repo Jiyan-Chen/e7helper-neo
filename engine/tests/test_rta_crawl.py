@@ -176,6 +176,99 @@ def test_request_caps_and_resume(db):
     assert int(day) == 12
 
 
+def test_priority_grade_and_shard(db):
+    """B14j1：赛季结束后补采——段位高的先采（同一段位里没采过的在前）；分片时各进程只采自己那一份、合起来不重不漏。"""
+    ranking = [{"nick_no": 100 + i, "world_code": "world_kor", "season_tiercode": g}
+               for i, g in enumerate(["champion", "legend", "warlord", "emperor"])]
+    # 100（优胜者）的对手 200 是王者：按段位优先时 200 排在战神 102、优胜者 100 前面
+    games = {"100": [battle(1, enemy_no=200, grades=("champion", "emperor"), fmt="global")]}
+    client = FakeClient("global", games, seeds=(), ranking=ranking)
+    crawler, clock = make(db, client)
+    crawler.run_server("global", threading.Event())  # 先按默认顺序采一遍，库里有了玩家和段位
+    assert [c[0] for c in client.calls] == ["101", "103", "102", "100", "200"]  # 没采过的里段位高的先，新发现的最后
+    conn = sqlite3.connect(db)
+    conn.execute("INSERT INTO players (server, season, nick_no, world, grade, grade_rank, depth, added) "
+                 "VALUES ('global', ?, '300', 'world_kor', 'warlord', 7, 1, 0)", (SEASON,))  # 一名没采过的战神
+    conn.commit()
+    clock[0] += 21 * 3600  # 都该重看了
+
+    client.calls.clear()
+    make(db, client, clock, priority="grade")[0].run_server("global", threading.Event())
+    assert [c[0] for c in client.calls] == ["101", "103", "200", "300", "102", "100"]
+
+    clock[0] += 21 * 3600
+    client.calls.clear()
+    parts = []
+    for i in range(3):
+        make(db, client, clock, priority="grade", shard=(i, 3))[0].run_server("global", threading.Event())
+        parts.append([c[0] for c in client.calls[sum(map(len, parts)):]])
+    assert all(int(n) % 3 == i for i, part in enumerate(parts) for n in part)
+    assert sorted(sum(parts, [])) == ["100", "101", "102", "103", "200", "300"]
+    for bad in ({"priority": "old"}, {"shard": (3, 3)}):
+        with pytest.raises(ValueError):
+            CrawlConfig(**bad)
+
+
+def test_free_season_rows_keep_season_grade(db):
+    """B14j1：赛季结束后再采，最近 100 场里新的是自由赛季的对局（段位重置过）——照样入库、带自己的赛季标记，
+    但玩家的段位只按这个赛季最新的那场更新，也不从自由赛季的对局扩展对手。"""
+    free = "pvp_rta_ss21f"
+    ranking = [{"nick_no": 100, "world_code": "world_kor", "season_tiercode": "emperor"}]
+    games = {"100": [battle(2, enemy_no=300, grades=("master", "emperor"), fmt="global", season=free),
+                     battle(1, enemy_no=200, grades=("legend", "emperor"), fmt="global")]}
+    client = FakeClient("global", games, seeds=(), ranking=ranking)
+    crawler, clock = make(db, client)
+    crawler.run_server("global", threading.Event())
+    conn = sqlite3.connect(db)
+    assert dict(conn.execute("SELECT season, COUNT(*) FROM battles GROUP BY season")) == {SEASON: 1, free: 1}
+    assert conn.execute("SELECT grade, grade_rank FROM players WHERE nick_no = '100'").fetchone() == ("legend", 9)
+    assert {r[0] for r in conn.execute("SELECT nick_no FROM players")} == {"100", "200"}  # 300 是自由赛季里的对手
+    # 之后最近 100 场全是自由赛季的：段位不动
+    games["100"] = [battle(3, enemy_no=300, grades=("challenger", "emperor"), fmt="global", season=free)]
+    clock[0] += 21 * 3600
+    crawler.run_server("global", threading.Event())
+    assert conn.execute("SELECT COUNT(*) FROM battles WHERE season = ?", (free,)).fetchone()[0] == 2
+    assert conn.execute("SELECT grade, grade_rank FROM players WHERE nick_no = '100'").fetchone() == ("legend", 9)
+
+
+def test_retry_when_database_locked(db, monkeypatch):
+    """B14j1：几个分片进程一起写库时偶尔 database is locked——回滚重试，对局数不重不漏；一直写不进去就停下说明原因。"""
+    from e7helper.core.rta import crawl as crawl_mod
+
+    monkeypatch.setattr(crawl_mod, "LOCK_WAIT", 0.0)
+    client = FakeClient("global", {"7": [game(1, "8", fmt="global"), game(2, "9", fmt="global")]}, seeds=("7",))
+    crawler, _ = make(db, client)
+    real, fails = crawler._store, [2]
+
+    def flaky(conn, server, job, rows):
+        if fails[0]:
+            fails[0] -= 1
+            conn.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('half', '1')")  # 写到一半
+            raise sqlite3.OperationalError("database is locked")
+        return real(conn, server, job, rows)
+
+    monkeypatch.setattr(crawler, "_store", flaky)
+    stats = crawler.run_server("global", threading.Event())
+    assert stats.battles_new == 2 and stats.battles_seen == 0 and stats.players_new == 3 and stats.errors == 0
+    conn = sqlite3.connect(db)
+    assert conn.execute("SELECT COUNT(*) FROM battles").fetchone()[0] == 2
+    assert conn.execute("SELECT COUNT(*) FROM meta WHERE k = 'half'").fetchone()[0] == 0  # 写到一半的回滚了
+
+    # 一直锁着：试 LOCK_RETRIES 次后停下，原因写进 stopped；别的错不重试
+    for message, tries in (("database is locked", crawl_mod.LOCK_RETRIES + 1), ("no such table: x", 1)):
+        calls = []
+
+        def broken(conn, server, job, rows, message=message, calls=calls):
+            calls.append(1)
+            raise sqlite3.OperationalError(message)
+
+        path = db.with_name(f"{len(message)}.sqlite")
+        crawler, _ = make(path, FakeClient("global", {"7": [game(1, "8", fmt="global")]}, seeds=("7",)))
+        monkeypatch.setattr(crawler, "_store", broken)
+        stats = crawler.run_server("global", threading.Event())
+        assert stats.stopped == f"采集库出错：{message}" and stats.errors == 1 and len(calls) == tries
+
+
 def test_stop_event(db):
     client = FakeClient("cn", {"1": [game(1, "2")]})
     crawler, _ = make(db, client)
