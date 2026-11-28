@@ -4,7 +4,7 @@
 `{"format": 1, "updated": "...", "heroes": [{"code": "c1168", "speed": 335}, {"code": "c2007"}]}`。
 选秀推荐（advise）请求里没传 pool 时用这里的英雄（预禁推荐不管英雄池）；先动概率里我方英雄用这里填的速度。
 B14e2 审核（用户意见）：RTA 助手始终按英雄池推荐；玩家没设置过（没有文件、文件坏了）时用默认的热门英雄
-（`default()`：主模型里训练时被选最多的 DEFAULT_SIZE 名，不写进文件，重训后跟着变）。`reset()` 删掉文件回到默认。
+（`default()`：优先收录指定英雄，其余按正式赛季选取次数补足 DEFAULT_SIZE 名，不写进文件，重训后跟着变）。`reset()` 删掉文件回到默认。
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ MODULE_ID = "rta_draft"
 POOL_FILE = "pool.json"
 FORMAT = 1
 SPEED_RANGE = (50, 400)
+DEFAULT_INCLUDE = frozenset({"c7016"})  # 兔女郎黑手党优芬妮仅有自由赛季数据，按用户意见进默认池
 DEFAULT_SIZE = 60  # 默认英雄池的人数：本赛季最常被选的前 60 名占全部选人的 93%（B14h 主模型，第 60 名被选 3.2 万次）
 
 
@@ -68,9 +69,9 @@ class Pool(BaseModel):
 
 
 def default(picks: Mapping[str, int], codes: Iterable[str] | None = None, n: int = DEFAULT_SIZE) -> Pool:
-    """默认英雄池：codes（主模型里有的英雄；不给 = picks 里的全部）里训练时被选最多的 n 名。"""
+    """默认英雄池：codes（主模型里有的英雄；不给 = picks 里的全部）里优先收录指定英雄，其余按正式赛季选取次数补足 n 名。"""
     pool = list(codes) if codes is not None else list(picks)
-    top = sorted(pool, key=lambda c: (-int(picks.get(c, 0)), c))[:n]
+    top = sorted(pool, key=lambda c: (c not in DEFAULT_INCLUDE, -int(picks.get(c, 0)), c))[:n]
     return Pool(heroes=[PoolHero(code=c) for c in top], default=True)
 
 

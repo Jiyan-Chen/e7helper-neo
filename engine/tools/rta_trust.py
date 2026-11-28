@@ -33,21 +33,21 @@ GRID = [0.0025, 0.005, 0.0075, 0.01, 0.0125, 0.015, 0.0175, 0.02, 0.025, 0.03, 0
 CHUNK = 4000
 
 
-def first_calc(ds: Dataset, train_rows: np.ndarray) -> speed.FirstCalc | None:
+def first_calc(ds: Dataset, train_rows: np.ndarray, speed_table: Path | None = None) -> speed.FirstCalc | None:
     """和搜索一样的快速先动概率（`speed.FAST`），占位按训练集的被选次数；没有速度表返回 None。"""
-    table = speed.load()
+    table = speed.load(speed_table)
     if table is None:
         return None
-    tok = ds.tokens[train_rows]
+    tok = ds.tokens[train_rows[ds.extra[train_rows] == 0]]
     return speed.FirstCalc(table, weights=dict(encode.pick_counts(tok, ds.codes)), slot_weights=speed.slot_counts(tok, ds.codes),
                            **speed.FAST)
 
 
-def measure(ds: Dataset, folder: Path, test_days: int = 7, mixed: bool = True) -> dict:
+def measure(ds: Dataset, folder: Path, test_days: int = 7, mixed: bool = True, speed_table: Path | None = None) -> dict:
     m = load(folder)
     sp = ds.split(test_days)
     rows = sp["test"]
-    calc = first_calc(ds, sp["train"]) if mixed and m.first else None
+    calc = first_calc(ds, sp["train"], speed_table) if mixed and m.first else None
     x = ds.encode(m.vocab, rows)
     heroes, y = x["heroes"], x["y"].astype(np.float64)
     size = m.vocab.size
@@ -118,8 +118,11 @@ def main() -> None:
     ap.add_argument("--test-days", type=int, default=7)
     ap.add_argument("--json", type=Path)
     ap.add_argument("--no-mix", action="store_true", help="用「不知道谁先动」的头（不按先动概率混合）")
+    ap.add_argument("--speed-table", type=Path, help="比较用的冻结速度表，默认随包的")
     a = ap.parse_args()
-    res = measure(Dataset.load(a.dataset), a.model, a.test_days, mixed=not a.no_mix)
+    if a.speed_table and not a.speed_table.is_file():
+        ap.error(f"速度表不存在：{a.speed_table}")
+    res = measure(Dataset.load(a.dataset), a.model, a.test_days, mixed=not a.no_mix, speed_table=a.speed_table)
     print(f"测试期 {res['from']} ~ {res['to']}：{res['matches']} 场、{res['moves']} 手"
           f"（胜率{'按先动概率混合' if res['mixed'] else '用不知道谁先动的头'}）")
     print(f"{'常见度':>14} {'手数':>8} {'说提升的':>8} {'提升兑现':>8} {'不利兑现':>8}")

@@ -953,11 +953,13 @@ class Advisor:
                                      **speed.FAST)
                      if speed_table is not None else None)
         vocab = model.vocab
+        # 补采英雄的实际训练次数影响模型可信度；占位频率仍用上面的正式赛季先验。
+        self.training_picks = model.meta.get("training_picks", priors.picks)
         self.counts = np.zeros(vocab.size)
         self.ban_rates = np.full(vocab.size, priors.mean_ban_rate())
         for i in range(encode.FIRST_HERO, vocab.size):
             code = vocab.code(i)
-            self.counts[i] = priors.pick_count(code)
+            self.counts[i] = self.training_picks.get(code, 0)
             rate = priors.ban_rate(code)
             if rate is not None:
                 self.ban_rates[i] = max(rate, 0.01)

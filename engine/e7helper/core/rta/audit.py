@@ -60,7 +60,7 @@ def rare_check(adv: Advisor, ds: Dataset, rows: np.ndarray, budget: float, progr
                 "top1_common": min(top[0]["common"]) if top else float("nan"),
                 "top1_uncertain": bool(top and top[0].get("uncertain")),
                 "top1_win": top[0]["win"] if top else float("nan"), "now": out["win"],
-                "real_rare": any(adv.priors.pick_count(c) < rare for c in real),
+                "real_rare": any(adv.training_picks.get(c, 0) < rare for c in real),
                 "real_common": min(float(prior[adv.model.vocab.hero(c)]) for c in real),
             })
         if progress:
@@ -144,7 +144,7 @@ def _play(adv: Advisor, ds: Dataset, row: int, side: str, rng: np.random.Generat
     theirs_ban = cols[sim.minimax_col(np.asarray(mat))]  # 对手按对它最稳妥的禁
     st = sim.with_bans(st, {foe: mine_ban, side: theirs_ban})
     final = float(sim.my_win(adv.win([st])[0], side))
-    rare = sum(1 for c in st.picks[side] if adv.priors.pick_count(c) < adv.cfg.rare_picks)
+    rare = sum(1 for c in st.picks[side] if adv.training_picks.get(c, 0) < adv.cfg.rare_picks)
     lineup = {"prebans": st.prebans, "picks": st.picks, "banned": st.banned}
     return {"final": final, "curve": curve, "rare": rare, "side": side, "lineup": lineup}
 

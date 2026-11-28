@@ -986,15 +986,19 @@ def rta_eval(
     runs: Annotated[list[str], typer.Argument(help="run 名字（runs/ 下的目录名）或路径")],
     split: Annotated[str, typer.Option("--split", help="test / val")] = "test",
     device: Annotated[str, typer.Option("--device", help="cpu / cuda")] = "cpu",
+    speed_table: Annotated[Optional[Path], typer.Option("--speed-table", exists=True, dir_okay=False,
+                          help="比较用的冻结速度表，默认随包的")] = None,
     as_json: Annotated[bool, typer.Option("--json", help="输出 JSON")] = False,
     dataset: DatasetOpt = None,
 ) -> None:
     """在快照的测试集上评估、对比多个 run（B14b）：胜率按局面 / 子集、选人对比热度基线。结果另存 run/eval-<split>.json。"""
+    from e7helper.core.rta import speed
     from e7helper.core.rta.dataset import Dataset
 
     ev = _train_mod("evaluate")
     ds = Dataset.load(_latest_dataset(dataset))
-    results = [ev.evaluate_run(_run_dir(r), ds, split, device) for r in runs]
+    reference = speed.load(speed_table) if speed_table else None
+    results = [ev.evaluate_run(_run_dir(r), ds, split, device, speed_table=reference) for r in runs]
     if as_json:
         console.print_json(data=results)
         return
@@ -1044,6 +1048,7 @@ def rta_export(
     """导出随包模型（B14b）：model.onnx + meta.json + parity.json，并核对 onnxruntime 和 torch 一致。"""
     import numpy as np
 
+    from e7helper.core.rta import encode
     from e7helper.core.rta.dataset import Dataset
     from e7helper.core.rta.model import bundled_dir
 
@@ -1069,8 +1074,11 @@ def rta_export(
     src = _run_dir(metrics_from) if metrics_from else run_dir
     ev_file = src / "eval-test.json"
     test_metrics = json.loads(ev_file.read_text(encoding="utf-8")) if ev_file.exists() else None
-    info = {"run": run_dir.name, "trained_on": {k: int(len(v)) for k, v in ds.split(0 if cfg["full"] else 7, 7).items()},
-            "dataset": {k: ds.meta.get(k) for k in ("season", "until", "first_day", "last_day", "kept")},
+    trained = ds.split(0 if cfg["full"] else cfg["test_days"], cfg["val_days"])
+    info = {"run": run_dir.name, "trained_on": {k: int(len(v)) for k, v in trained.items()},
+            "training_picks": dict(encode.pick_counts(ds.tokens[trained["train"]], ds.codes)),
+            "dataset": {"source": path.name, **{k: ds.meta[k] for k in ("season", "until", "first_day", "last_day",
+                        "kept", "servers", "exclude_before", "extra", "extra_until", "extra_kept") if k in ds.meta}},
             "test_metrics_from": src.name if test_metrics else None,
             "test_metrics": _export_metrics(test_metrics) if test_metrics else None}
     out = out or bundled_dir()
@@ -1524,6 +1532,7 @@ def rta_speed(
     servers: Annotated[str, typer.Option("--servers", help="用哪些服的开局行动条拟合（逗号分隔；能力值快照用第一个服的）；B14h 起只用海外")] = "global",
     out: Annotated[Optional[Path], typer.Option("--out", help="输出路径，默认随包 assets/data/rta/speed.json")] = None,
     db: Annotated[Optional[Path], typer.Option("--db", help="采集库 sqlite 路径")] = None,
+    dataset: Annotated[Optional[Path], typer.Option("--dataset", "-d", help="用指定快照的开局行动条，按来源反推缺少直方图的新英雄")] = None,
     no_clean: Annotated[bool, typer.Option("--no-clean", help="不去掉官方直方图里「没算装备」的低档尖峰（B14h）")] = False,
     as_json: Annotated[bool, typer.Option("--json", help="输出拟合报告 JSON")] = False,
 ) -> None:
@@ -1539,11 +1548,23 @@ def rta_speed(
     if not hists:
         _fail(f"采集库里没有 {server_list[0]} {season} 的能力值快照：先 e7helper rta herostats -s {server_list[0]}")
         raise typer.Exit(1)
-    matches = herostats.energy_matches(season, servers=server_list, db_path=db)
+    targets = {}
+    if dataset:
+        from e7helper.core.rta.dataset import Dataset
+
+        ds = Dataset.load(dataset)
+        if ds.meta.get("season") != season or set(ds.meta.get("servers", [])) != set(server_list):
+            _fail("快照的赛季或服务器与 --season / --servers 不符")
+            raise typer.Exit(2)
+        matches, targets = speed.snapshot_samples(ds)
+    else:
+        matches = herostats.energy_matches(season, servers=server_list, db_path=db)
     console.print(f"能力值快照 {len(hists)} 名英雄 · 有开局行动条的对局 {len(matches)} 场")
     hdb = hero_db()
     base = None if no_clean else {c: h.stats["spd"] for c in hists if (h := hdb.get(c)) and h.stats.get("spd")}
-    res = speed.build(hists, matches, season=season, base_speeds=base)
+    res = speed.build(hists, matches, season=season, base_speeds=base, missing_hists=targets)
+    if dataset:
+        res["data"]["source"] = dataset.name
     if base is not None:
         top = sorted((r for r in res["removed"] if r["grade"] == "legend"), key=lambda r: -r["share"])[:8]
         console.print(f"去掉「没算装备」的低档尖峰：{len(res['removed'])} 份直方图（英雄 × 段位）；传说段最多的："

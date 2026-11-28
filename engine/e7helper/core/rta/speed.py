@@ -31,6 +31,7 @@ import time
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from datetime import date
 from functools import lru_cache
 from pathlib import Path
 
@@ -139,7 +140,9 @@ class SpeedTable:
         have = self.hists.get(code)
         out = None
         if have:
-            if g is None:
+            if "all" in have:  # 自由赛季的段位重置，只保存合并分布
+                out = self._grade_dist(code, "all")
+            elif g is None:
                 total = sum(h.sum() for h in have.values())
                 out = sum(self._grade_dist(code, x) * (have[x].sum() / total) for x in have)
             else:
@@ -155,7 +158,9 @@ class SpeedTable:
         key = ("*", g)
         if key not in self._dist:
             acc = np.zeros(OFFICIAL_BINS)
-            for have in self.hists.values():
+            for c, have in self.hists.items():
+                if c in self.data.get("implied", {}):  # 对局场数与官方配装人数口径不同
+                    continue
                 for x, h in have.items():
                     if g is None or x == g:
                         acc += h
@@ -363,7 +368,10 @@ class FirstCalc:
         """ids [B, m]（table 的行号，pad = 空位）→ 这一方最先到的时间的对数生存函数 [B, K]；不到 4 名用占位补。"""
         ids = np.asarray(ids, dtype=np.int64).reshape(len(ids), -1)
         n = np.count_nonzero(ids != pad, axis=1)
-        out = table[ids].sum(axis=1)  # 空位也加进去了，下面减掉
+        # 按队员顺序累加，避免为整批阵容分配 [B, m, K] 临时数组。
+        out = np.zeros((len(ids), table.shape[1]), dtype=table.dtype)
+        for column in ids.T:
+            out += table[column]
         out -= (ids.shape[1] - n)[:, None].astype(table.dtype) * table[pad][None, :]
         return out + table[len(table) - TEAM - 1 + np.minimum(n, TEAM)]
 
@@ -605,6 +613,52 @@ def match_units(m) -> list[EnergyUnit] | None:
     return out if len(out) == 2 * (rules.PICKS_PER_SIDE - 1) else None
 
 
+def snapshot_units(ds, rows: np.ndarray, *, pooled: bool = False):
+    """快照行 → 后禁后在场且都有行动条的八人。合并段位时，参照英雄也用各段位的混合分布。"""
+    from . import encode
+
+    @lru_cache(maxsize=None)
+    def unit(hero: int, side: str, grade: int, energy: int) -> EnergyUnit:
+        return EnergyUnit(ds.codes[hero], side, rules.GRADE_BUCKETS[grade - 1] if grade and not pooled else None, energy)
+
+    for row in rows:
+        tokens = ds.tokens[row]
+        grades = ds.grades[row]
+        units = [unit(int(h), side, int(grades[int(side == "S")]), int(e))
+                 for h, side, e in zip(tokens[encode.PICK_POS:encode.PICK_POS + encode.N_PICKS],
+                                       rules.PICK_ORDER, ds.energy[row])
+                 if h >= 0 and e >= 0 and h != tokens[encode.BAN_POS[side]]]
+        if len(units) == 2 * TEAM:
+            yield units
+
+
+def snapshot_samples(ds, eval_limit: int = 3000):
+    """正式赛季按快照日期顺序拟合 / 验收。两名缺官方直方图的英雄只用指定来源。"""
+    from . import encode
+
+    picks = ds.tokens[:, encode.PICK_POS:encode.PICK_POS + encode.N_PICKS]
+    banned = ds.tokens[:, [encode.BAN_POS[side] for side in rules.PICK_ORDER]]
+    active = (picks != banned) & (picks >= 0)
+    known = (ds.first_mover >= 0) & (((ds.energy >= 0) & active).sum(axis=1) == 2 * TEAM)
+    official = np.flatnonzero(known & (ds.extra == 0))
+    matches = list(snapshot_units(ds, official))
+    targets = {}
+    if len(official) and ds.meta.get("season") == "pvp_rta_ss21":
+        # 茉萝的配装在 11-07 后稳定；留出最后验收样本所在的日期。
+        # 即使最后一天不足 eval_limit，拟合也不会跨进验收日。
+        last_test = min(len(official) - int(len(official) * 0.8), eval_limit)
+        before_test = ds.day[official[-last_test]]
+        recent = (ds.extra == 0) & (ds.day >= date(2026, 11, 7).toordinal()) & (ds.day < before_test)
+        sources = [("c2187", recent, False)]
+        if ds.meta.get("extra") == {"pvp_rta_ss21f": ["c7016"]}:
+            sources.append(("c7016", ds.extra != 0, True))
+        for code, source, pooled in sources:
+            if code in ds.codes:
+                present = (picks == ds.codes.index(code)).any(axis=1)
+                targets[code] = snapshot_units(ds, np.flatnonzero(known & source & present), pooled=pooled)
+    return matches, targets
+
+
 def _elapsed(table: SpeedTable, units: Sequence[EnergyUnit], half: float) -> float | None:
     """参照英雄 → 第一个行动前经过的「时间」（行动条 / 速度）；参照不够返回 None。"""
     est = []
@@ -631,6 +685,32 @@ def implied_speeds(table: SpeedTable, units: Sequence[EnergyUnit]) -> list[float
         push = float((table.rules.get(u.code) or {}).get("push") or 0)
         out.append(None if push else (u.energy - half) / t)
     return out
+
+
+def implied_histograms(table: SpeedTable, targets: dict) -> dict:
+    """没有官方直方图时，按同场参照英雄反推完整速度分布；各档计数用真实样本数。"""
+    heroes = {}
+    for code, matches in targets.items():
+        if code in table.hists:
+            continue
+        counts = defaultdict(lambda: np.zeros(len(EDGES) - 1, dtype=int))
+        for units in matches:
+            estimates = implied_speeds(table, units)
+            for u, value in zip(units, estimates or ()):
+                if u.code == code and value is not None:
+                    i = int(np.clip(np.searchsorted(EDGES, value, side="right") - 1, 0, len(EDGES) - 2))
+                    counts[analysis_grade(u.grade) or "all"][i] += 1
+        if len(counts) > 1:
+            counts.pop("all", None)  # 按段位估计时跳过没有段位的观测
+        grades = {}
+        for grade, bins in counts.items():
+            if bins.sum() >= LOW_MIN:
+                tail = bins[-TAIL_BINS:]
+                grades[grade] = {"hist": [*bins[:-TAIL_BINS].tolist(), int(tail.sum())],
+                                 "tail": _norm(tail).tolist()}
+        if grades:
+            heroes[code] = grades
+    return heroes
 
 
 def fit_tails(table: SpeedTable, matches: Iterable[Sequence[EnergyUnit]], *, shrink: float = SHRINK,
@@ -797,7 +877,8 @@ def refit_low(raw: dict[str, dict[str, Sequence[float]]], clean: dict[str, dict[
 
 
 def build(hists: dict[str, dict[str, list[float]]], matches: Sequence[Sequence[EnergyUnit]], *, season: str,
-          holdout: float = 0.2, eval_limit: int = 3000, base_speeds: dict[str, float] | None = None) -> dict:
+          holdout: float = 0.2, eval_limit: int = 3000, base_speeds: dict[str, float] | None = None,
+          missing_hists: dict | None = None) -> dict:
     """官方直方图 + 有行动条的对局（按时间排好）→ speed.json 的内容。
 
     前 (1 − holdout) 的对局拟合尾部、选开局随机，最后 holdout 的对局验收（最多 eval_limit 场）。
@@ -828,6 +909,10 @@ def build(hists: dict[str, dict[str, list[float]]], matches: Sequence[Sequence[E
         if jitter != JITTER:
             tails = fit_tails(SpeedTable.from_hists(hists, season=season, jitter=jitter), fit_on)
     data = make(jitter, tails)
+    if missing_hists:
+        inferred = implied_histograms(SpeedTable(data), missing_hists)
+        data["heroes"].update(inferred)
+        data["implied"] = {c: {g: sum(d["hist"]) for g, d in grades.items()} for c, grades in inferred.items()}
     final = SpeedTable(data)
     no_tail = lambda h: evaluate(SpeedTable.from_hists(h, season=season, jitter=jitter), test_on)  # noqa: E731
     data["fit"] = {"matches": len(matches), "fit_on": len(fit_on), "test_on": len(test_on), "tail_used": tails["used"],

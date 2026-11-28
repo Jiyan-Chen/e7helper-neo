@@ -6,7 +6,7 @@
 | `POST /rta/advise` | 当前局面：轮到我方 → `recommend`（5–8 个，两手回合另有按英雄的 `heroes`）；轮到对手 → `opponent`（可能怎么选、威胁）；选完 10 手 → `ban`（4 × 4 矩阵、推荐、纳什混合）；后禁也完了 → 只有胜率。局面不合法 422 `invalid_state`（detail 是中文问题列表） |
 | `POST /rta/preban` | 预禁推荐（先后手可以不知道、可以固定一名） |
 | `POST /rta/first` | 先动概率（B14d1）：两队英雄 + 段位 → 每方、每名英雄第一个行动的概率；没有速度表 503 `no_speed_data` |
-| `GET /rta/pool`、`PUT /rta/pool`、`DELETE /rta/pool` | 英雄池（B14d1）：`{heroes: [{code, speed?}], default}`，存在 `<数据目录>/modules/rta_draft/pool.json`；B14h 起只收模型里有的英雄（PUT 有别的 422 `not_in_model`，GET / advise 跳过以前存的）；B14e2 起没设置过时是默认的热门英雄（`default: true`，主模型里被选最多的 60 名），DELETE 删掉存的、回到默认 |
+| `GET /rta/pool`、`PUT /rta/pool`、`DELETE /rta/pool` | 英雄池（B14d1）：`{heroes: [{code, speed?}], default}`，存在 `<数据目录>/modules/rta_draft/pool.json`；B14h 起只收模型里有的英雄（PUT 有别的 422 `not_in_model`，GET / advise 跳过以前存的）；B14e2 起没设置过时是默认的热门英雄（`default: true`，优先收录指定英雄，其余按正式赛季被选次数补足 60 名），DELETE 删掉存的、回到默认 |
 | `GET /rta/priors` | 每名英雄本赛季的出场数据（B14e1，选秀页的英雄网格排序 / 标记用）：被选次数、后禁率、预禁率、是否冷门 |
 
 局面的格式和 `DraftState.to_dict()` 一样，按先手方 F / 后手方 S 分：`prebans`、`picks`（这一方按顺序的选人）、
@@ -122,9 +122,11 @@ def build_rta_router() -> APIRouter:
 
     @r.get("/rta/priors", summary="英雄的出场数据")
     def priors_info() -> dict:
-        """每名英雄：`picks` 训练数据里被选的次数、`rare`（< rare_picks 次，推荐里标「数据少」）、
+        """每名英雄：`picks` 正式赛季被选的次数、`rare`（实际训练被选 < rare_picks 次，推荐里标「数据少」）、
         `ban_rate` 可被后禁时被禁的比例（数据少是 null）、`preban` 双方 ≥ 优胜者时一方预禁它的比例
-        （只从各前 300 组预禁组合里数，两个先后手平均，排序用）。没出现过的英雄不在里面（= 0 次）。"""
+        （只从各前 300 组预禁组合里数，两个先后手平均，排序用）。没出现过的英雄不在里面（= 0 次）。
+        按英雄补采的英雄（priors 的 `supplement`，例如自由赛季才有数据的优芬妮）：`picks` 用补采赛季的选取率折成整季的量、
+        `preban` 用补采赛季里的预禁率（B14j2 审核：只数正式赛季时她是 0，选秀页英雄网格把她排到最后）。"""
         adv = advisor()
         pr = adv.priors
         pre: dict[str, float] = {}
@@ -133,8 +135,12 @@ def build_rta_router() -> APIRouter:
             for (a, b), share in pairs:
                 for c in (a, b):
                     pre[c] = pre.get(c, 0.0) + share / len(rules.SIDES)
-        heroes = {c: {"picks": n, "rare": n < adv.cfg.rare_picks, "ban_rate": pr.ban_rate(c),
-                      "preban": round(pre.get(c, 0.0), 5)} for c, n in pr.picks.items()}
+        picks = {**dict.fromkeys(adv.training_picks, 0), **pr.picks}
+        for c, sup in pr.supplement.items():
+            picks[c] = pr.popularity(c)
+            pre[c] = max(pre.get(c, 0.0), float(sup.get("preban_rate", 0.0)))
+        heroes = {c: {"picks": n, "rare": adv.training_picks.get(c, 0) < adv.cfg.rare_picks, "ban_rate": pr.ban_rate(c),
+                      "preban": round(pre.get(c, 0.0), 5)} for c, n in picks.items()}
         return {"built": pr.meta.get("built"), "matches": pr.meta.get("matches"),
                 "rare_picks": adv.cfg.rare_picks, "heroes": heroes}
 

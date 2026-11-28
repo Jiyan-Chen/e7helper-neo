@@ -172,6 +172,8 @@ class RtaModel:
         for s in range(0, len(heroes), MAX_BATCH):
             w, p = self.session.run(None, {"heroes": np.ascontiguousarray(heroes[s:s + MAX_BATCH], dtype=np.int64),
                                            "ctx": np.ascontiguousarray(ctx[s:s + MAX_BATCH], dtype=np.int64)})
+            if len(heroes) <= MAX_BATCH:
+                return w, p  # 单批结果已连续，无需再复制整批选人输出。
             wins.append(w)
             picks.append(p)
         return np.concatenate(wins), np.concatenate(picks)

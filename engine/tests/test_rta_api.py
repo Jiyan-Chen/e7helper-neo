@@ -62,6 +62,20 @@ def test_priors(client, monkeypatch):
     assert "c04" not in d["heroes"]  # 没出现过的不列
 
 
+def test_priors_supplement_sorts_like_season(client, monkeypatch):
+    """B14j2 审核：补采英雄（正式赛季 0 次）用折成整季的次数和补采赛季的预禁率，网格排序不会把她排到最后。"""
+    pr = fake_priors({"c00": 5000, "c01": 300}, preban=PRE)
+    pr.meta["supplement"] = {"c06": {"seasons": ["ss_f"], "matches": 100, "picks": 48, "prebans": 2,
+                                     "equiv_picks": 4800, "preban_rate": 0.01}}
+    model = FakeModel({c: 1.0 for c in CODES}, {c: 0.0 for c in CODES})
+    model.meta["training_picks"] = {"c00": 5000, "c01": 300, "c06": 48}
+    monkeypatch.setattr(search, "load", lambda: search.Advisor(model, pr))
+    heroes = client.get("/api/rta/priors").json()["heroes"]
+    assert heroes["c06"]["picks"] == 4800 and heroes["c06"]["preban"] == pytest.approx(0.01)
+    assert heroes["c06"]["rare"]  # 冷门照旧看实际训练次数
+    assert heroes["c00"]["picks"] == 5000 and heroes["c01"]["picks"] == 300
+
+
 def test_advise_my_turn(client):
     d = client.post("/api/rta/advise", json={"side": "S", "state": _state(["c00"])}).json()
     assert d["phase"] == "pick" and d["turn"] == "mine" and d["slots"] == 2
@@ -118,6 +132,7 @@ def _table():
 def test_default_pool_takes_the_most_picked_heroes():
     pool = rpool.default({"a": 10, "b": 30, "c": 20, "d": 30}, ["a", "b", "c"], n=2)
     assert pool.default and pool.codes == ["b", "c"]  # d 不在模型里
+    assert rpool.default({"a": 10, "b": 30}, ["a", "b", "c7016"], n=2).codes == ["c7016", "b"]
     assert rpool.default({"a": 5, "b": 5}, n=5).codes == ["a", "b"]  # 一样多按编号
 
 

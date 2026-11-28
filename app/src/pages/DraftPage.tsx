@@ -187,7 +187,7 @@ function slotSuggest(a: Advice | undefined): SlotSuggest[] {
 function PoolInfo({ count, isDefault }: { count: number; isDefault: boolean }) {
   return (
     <span className="flex items-center gap-2 text-sm whitespace-nowrap"
-      title={isDefault ? "还没设置过英雄池，先用本赛季最常被选的英雄" : "只推荐英雄池里的英雄"}>
+      title={isDefault ? "当前使用赛季默认英雄池" : "只推荐英雄池里的英雄"}>
       <ListChecks className="size-4 text-muted" />
       <span>英雄池 <span className="num">{count}</span> 名</span>
       {isDefault && <span className="rounded border border-white/15 px-1.5 text-[11px] leading-[18px] text-muted">默认</span>}

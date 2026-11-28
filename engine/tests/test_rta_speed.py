@@ -65,6 +65,46 @@ def test_first_mover_basics():
     assert r["heroes"][0]["no_data"] and 0 < r["sides"]["mine"] < 1
 
 
+def test_snapshot_speed_sources_exclude_validation_day_and_reset_ranks():
+    from datetime import date
+    from rta_fakes import synthetic_dataset
+
+    ds = synthetic_dataset(n=6)
+    ds.meta.update(season="pvp_rta_ss21", extra={"pvp_rta_ss21f": ["c7016"]})
+    ds.day[:] = [date(2026, 11, d).toordinal() for d in (6, 7, 10, 14, 14, 14)]
+    ds.extra[4:] = 1
+    ds.tokens[:] = ds.tokens[0]
+    ds.first_mover[:] = 1
+    ds.energy[:] = 80
+    ds.grades[:] = encode.grade_id("champion")
+    picks = ds.tokens[0, encode.PICK_POS:encode.PICK_POS + encode.N_PICKS]
+    active = np.flatnonzero(~np.isin(picks, ds.tokens[0, 15:]))
+    ds.codes[picks[active[0]]] = "c2187"
+    ds.codes[picks[active[1]]] = "c7016"
+    ds.energy[-1, active[2]] = -1  # 缺一名在场英雄的行动条
+
+    official, targets = speed.snapshot_samples(ds, eval_limit=1)
+    moro, yufine = list(targets["c2187"]), list(targets["c7016"])
+    assert len(official) == 4 and all(len(units) == 8 for units in official)
+    assert len(moro) == 2 and all(u.grade == "champion" for units in moro for u in units)
+    assert len(yufine) == 1 and all(u.grade is None for u in yufine[0])
+
+
+def test_implied_histogram_pooled_and_ranked():
+    anchors = [EnergyUnit("a", "F", "legend", 70), EnergyUnit("a", "S", "champion", 70),
+               EnergyUnit("a", "F", "legend", 70)]
+    ref = table(a=one_bin(5))
+    slow = [*anchors, EnergyUnit("y", "S", None, 58)]
+    fast = [*anchors, EnergyUnit("m", "S", "champion", 100)]
+    inferred = speed.implied_histograms(ref, {"y": [slow] * 40, "m": [fast] * 40})
+    assert set(inferred["y"]) == {"all"} and set(inferred["m"]) == {"champion"}
+    assert sum(inferred["y"]["all"]["hist"]) == 40
+    t = SpeedTable({"heroes": {**ref.data["heroes"], **inferred}, "implied": inferred})
+    np.testing.assert_equal(t.dist("y", "legend"), t.dist("y", "master"))
+    np.testing.assert_allclose(t.average(), ref.average())
+    assert t.quantiles(t.dist("m", "legend"))[1] > t.quantiles(t.dist("y", None))[1]
+
+
 def test_opening_rules():
     t = table(c1133=one_bin(6), c1153=one_bin(2), other=one_bin(9))
     zio, harsetti = "c1133", "c1153"

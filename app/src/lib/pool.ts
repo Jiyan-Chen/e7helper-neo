@@ -1,6 +1,6 @@
 // RTA 英雄池（B14e2）：在英雄图鉴里勾选自己有的英雄（可以填速度），RTA 助手始终只推荐这些（第 2 轮审核去掉了开关）。
 // 存在引擎 GET / PUT / DELETE /api/rta/pool（<数据目录>/modules/rta_draft/pool.json），只收选秀模型里有的英雄；
-// 没设置过时是默认的热门英雄（default: true，主模型里被选最多的 60 名），DELETE 回到默认。
+// 没设置过时是默认的热门英雄（default: true，收录指定英雄，其余按正式赛季选取次数补足 60 名），DELETE 回到默认。
 
 export interface PoolHero {
   code: string;

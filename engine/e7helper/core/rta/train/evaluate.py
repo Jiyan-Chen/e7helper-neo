@@ -173,6 +173,10 @@ def subsets(ds, rows: np.ndarray, vocab: encode.Vocab) -> dict[str, np.ndarray]:
     from ..dataset import SERVERS
 
     out = {"all": np.ones(len(rows), dtype=bool), "champion+": ds.champion_plus()[rows]}
+    if "c2187" in ds.codes:
+        moro = (ds.tokens[rows] == ds.codes.index("c2187")).any(axis=1)
+        out["含茉萝"] = moro
+        out["不含茉萝"] = ~moro
     for i, s in enumerate(SERVERS):
         out[s] = ds.server[rows] == i
     # B14g：战绩站的段位是赛后的，看段位的旧模型在段位不同的对局上占便宜（相差两档的段位高的一方全胜），分开看才公平
@@ -233,7 +237,7 @@ def first_calc(ds, train_rows: np.ndarray, speed_table=None):
     table = speed_table if speed_table is not None else speed.load()
     if table is None:
         return None
-    tokens = ds.tokens[train_rows]
+    tokens = ds.tokens[train_rows[ds.extra[train_rows] == 0]]
     return speed.FirstCalc(table, weights=dict(encode.pick_counts(tokens, ds.codes)),
                            slot_weights=speed.slot_counts(tokens, ds.codes))
 

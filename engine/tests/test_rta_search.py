@@ -459,15 +459,68 @@ def test_mixed_preban_and_win():
     assert adv.win([st])[0] == pytest.approx(float(adv.model.win([st], first, ref)[0]))
 
 
+def test_supplement_supports_search_without_inflating_popularity():
+    model = FakeModel(STRENGTH, POP)
+    model.meta["training_picks"] = {**PICKS, RARE: 4824}
+    popularity = fake_priors(PICKS)
+    popularity.picks.pop(RARE, None)
+    adv = search.Advisor(model, popularity)
+    assert adv.counts[model.vocab.hero(RARE)] == 4824
+    assert adv.priors.pick_count(RARE) == 0
+
+
 def test_priors_slots_roundtrip():
     from e7helper.core.rta import priors as rpriors
     from rta_fakes import synthetic_dataset
 
-    data = rpriors.build(synthetic_dataset(n=50))
+    ds = synthetic_dataset(n=50)
+    data = rpriors.build(ds)
+    # 把同一行追加成补采行；所有正式赛季的计数都应相同。
+    import dataclasses
+
+    duplicate = dataclasses.replace(ds, **{k: np.concatenate([v, v[:1]]) for k, v in vars(ds).items()
+                                          if isinstance(v, np.ndarray)})
+    duplicate.extra[-1] = 1
+    with_extra = rpriors.build(duplicate)
+    for key in ("matches", "champion_plus", "picks", "preban", "postban", "slots"):
+        assert with_extra[key] == data[key]
     assert len(data["slots"]) == rules.PICKS_PER_SIDE and sum(data["slots"][0].values()) == 100
     p = rpriors.Priors.from_dict(data)
     assert p.slots == data["slots"] and "slots" not in p.meta
     assert rpriors.Priors.from_dict({k: v for k, v in data.items() if k != "slots"}).slots == []  # 旧文件
+
+
+def test_priors_supplement_scales_extra_heroes():
+    """B14j2 审核：补采英雄按补采赛季的选取率折成整季的量，只进 supplement，正式赛季的计数不变。"""
+    import dataclasses
+
+    from e7helper.core.rta import priors as rpriors
+    from rta_fakes import synthetic_dataset
+
+    ds = synthetic_dataset(n=50)
+    base = rpriors.build(ds)
+    picks = slice(encode.PICK_POS, encode.PICK_POS + encode.N_PICKS)
+    hero = int(ds.tokens[0, encode.PICK_POS])
+    code = ds.codes[hero]
+    rows = np.flatnonzero((ds.tokens[:, picks] == hero).any(axis=1))[:5]
+    seen = {"ss_f": {"2026-11-14": 8, "2026-11-15": 12}}
+    dup = dataclasses.replace(ds, **{k: np.concatenate([v, v[rows]]) for k, v in vars(ds).items()
+                                     if isinstance(v, np.ndarray)},
+                              meta={**ds.meta, "extra": {"ss_f": [code]}, "extra_seen": seen})
+    dup.extra[len(ds.tokens):] = 1
+    data = rpriors.build(dup)
+    for key in ("matches", "champion_plus", "picks", "preban", "postban", "slots"):
+        assert data[key] == base[key]
+    tok = dup.tokens[len(ds.tokens):]
+    n = int((tok[:, picks] == hero).sum())
+    k = int((tok[:, [*encode.PREBAN_POS["F"], *encode.PREBAN_POS["S"]]] == hero).sum())
+    sup = data["supplement"][code]
+    assert set(data["supplement"]) == {code} and sup["seasons"] == ["ss_f"] and sup["matches"] == 20
+    assert sup["picks"] == n > 0 and sup["prebans"] == k
+    assert sup["equiv_picks"] == round(n / 20 * 50) and sup["preban_rate"] == pytest.approx(k / 40, abs=1e-5)
+    p = rpriors.Priors.from_dict(data)
+    assert p.popularity(code) == max(p.pick_count(code), sup["equiv_picks"]) and p.popularity("nobody") == 0
+    assert base["supplement"] == {} and rpriors.Priors.from_dict({"picks": {}}).supplement == {}  # 没补采 / 旧文件
 
 
 # —— 随包模型 ——

@@ -1,6 +1,6 @@
-"""新旧 RTA 模型在留出日上的直接比较（B14g 写成脚本；B14h 时只在会话里跑过）。
+"""新旧 RTA 模型在留出日或连续测试段上的直接比较（B14g 写成脚本；B14h 时只在会话里跑过）。
 
-两个全量模型都没见过的那一天（建一份含这一天的快照放到 F:\\e7helper-data\\rta\\holdout\\，别放 datasets\\）：
+只评估正式赛季的行。可以是两个全量模型都没见过的留出日，也可以是新切分模型与旧随包模型都没见过的日期段。
 每个模型目录读随包格式（model.onnx + meta.json），按局面 0 / 5 / 10 / 11 给 log loss / AUC，分子集（全部、双方 ≥ 优胜者、
 段位同档 / 差 1 档 / 差 ≥ 2 档），n11 对第一个模型做配对自助法（1000 次）的 95% 区间。
 
@@ -32,7 +32,9 @@ STATES = (0, 5, 10, 11)
 def subsets(ds: Dataset, rows: np.ndarray) -> dict[str, np.ndarray]:
     gap = np.abs(ds.grades[rows, 0].astype(int) - ds.grades[rows, 1].astype(int))
     known = (ds.grades[rows] > 0).all(axis=1)
-    return {"全部": np.ones(len(rows), dtype=bool), "≥优胜者": ds.champion_plus()[rows],
+    new_ids = [ds.codes.index(c) for c in ("c2187", "c7016") if c in ds.codes]
+    has_new = np.isin(ds.tokens[rows], new_ids).any(axis=1)
+    return {"全部": np.ones(len(rows), dtype=bool), "不含茉萝和优芬妮": ~has_new, "≥优胜者": ds.champion_plus()[rows],
             "段位同档": known & (gap == 0), "段位差1档": known & (gap == 1), "段位差≥2档": known & (gap >= 2)}
 
 
@@ -44,7 +46,10 @@ def ll_rows(p: np.ndarray, y: np.ndarray) -> np.ndarray:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("holdout", type=Path)
-    ap.add_argument("--day", required=True, help="留出的那一天（UTC），如 2026-11-02")
+    ap.add_argument("--day", required=True, type=date.fromisoformat, help="留出日或起始日（UTC，含）")
+    ap.add_argument("--until", type=date.fromisoformat, help="结束日（含），默认只评估起始日")
+    ap.add_argument("--train-until", type=date.fromisoformat, help="占位频率使用的最后一个正式赛季训练日")
+    ap.add_argument("--speed-table", type=Path, help="两个模型共同使用的速度表，默认随包的")
     ap.add_argument("--model", type=Path, action="append", required=True, help="模型目录（可以给几个，第一个是基准）")
     ap.add_argument("--train", type=Path, help="训练快照（占位用每一手的被选次数）；不给用留出快照里这一天以前的")
     ap.add_argument("--boot", type=int, default=1000)
@@ -52,21 +57,33 @@ def main() -> None:
     args = ap.parse_args()
 
     ds = Dataset.load(args.holdout)
-    day = date.fromisoformat(args.day).toordinal()
-    rows = np.flatnonzero(ds.day == day)
+    day = args.day.toordinal()
+    end = (args.until or args.day).toordinal()
+    if end < day or (args.train_until and args.train_until >= args.day):
+        ap.error("结束日不能早于起始日，训练截止日必须早于留出段")
+    period = f"{args.day} ~ {date.fromordinal(end)}"
+    rows = np.flatnonzero((ds.extra == 0) & (ds.day >= day) & (ds.day <= end))
     if not len(rows):
-        raise SystemExit(f"{args.holdout.name} 里没有 {args.day} 的对局")
+        raise SystemExit(f"{args.holdout.name} 里没有 {period} 的正式赛季对局")
     y = ds.first_wins[rows].astype(np.float64)
     head = encode.first_heads(ds.first_mover[rows])
     subs = subsets(ds, rows)
-    print(f"{args.holdout.name} · {args.day}：{len(rows)} 场，知道谁先动 {int((head < 2).sum())} 场；"
+    print(f"{args.holdout.name} · {period}：{len(rows)} 场，知道谁先动 {int((head < 2).sum())} 场；"
           + "，".join(f"{k} {int(v.sum())}" for k, v in subs.items()))
 
-    table = speed.load()
+    table = speed.load(args.speed_table)
+    if args.speed_table and table is None:
+        ap.error(f"速度表不存在：{args.speed_table}")
     first = ref = None
+    frequencies = None
     if table is not None:
         src = Dataset.load(args.train) if args.train else ds
-        train_rows = np.arange(len(src)) if args.train else np.flatnonzero(src.day < day)
+        last_train = args.train_until.toordinal() if args.train_until else day - 1
+        train_rows = np.flatnonzero((src.extra == 0) & (src.day <= last_train))
+        if not len(train_rows) and (args.train or args.train_until):
+            ap.error("指定的训练范围内没有正式赛季对局")
+        frequencies = {"source": (args.train or args.holdout).name, "official_rows": len(train_rows),
+                       "last_day": src.day_str(src.day[train_rows].max()) if len(train_rows) else None}
         tokens = src.tokens[train_rows]
         calc = speed.FirstCalc(table, weights=dict(encode.pick_counts(tokens, src.codes)),
                                slot_weights=speed.slot_counts(tokens, src.codes))
@@ -99,8 +116,11 @@ def main() -> None:
                 ctx[:, :2] = encode.GRADE_UNKNOWN
                 variants.append((name + " · 段位换成不知道", m.all_states(x["heroes"], ctx)[..., encode.HEAD_U]))
 
-    out = {"day": args.day, "n": int(len(rows)), "models": {}}
-    rng = np.random.default_rng(0)
+    out = {"day": args.day.isoformat(), "until": date.fromordinal(end).isoformat(), "n": len(rows),
+           "snapshot": args.holdout.name, "speed_table": str(args.speed_table or speed.bundled_path()),
+           "frequencies": frequencies, "subsets": {k: int(v.sum()) for k, v in subs.items()}, "models": {}}
+    if args.boot < 1:
+        ap.error("--boot 至少为 1")
     base = variants[0][1]
     for name, p in variants:
         res = {}
@@ -111,16 +131,21 @@ def main() -> None:
             res[sub] = {str(n): metrics.win_metrics(p[m, n], y[m]) for n in STATES}
         # n11 配对差（对基准），只算两者都有的对局
         both = ~np.isnan(p[:, encode.POSTBAN]) & ~np.isnan(base[:, encode.POSTBAN])
-        d = ll_rows(p[both, encode.POSTBAN], y[both]) - ll_rows(base[both, encode.POSTBAN], y[both])
-        boots = [d[rng.integers(0, len(d), len(d))].mean() for _ in range(args.boot)]
-        res["vs_base_n11"] = {"n": int(both.sum()), "diff": float(d.mean()),
-                              "ci": [float(np.quantile(boots, 0.025)), float(np.quantile(boots, 0.975))]}
+        delta = ll_rows(p[:, encode.POSTBAN], y) - ll_rows(base[:, encode.POSTBAN], y)
+        for label, key in (("全部", "vs_base_n11"), ("不含茉萝和优芬妮", "vs_base_n11_without_new")):
+            d = delta[both & subs[label]]
+            if len(d):
+                rng = np.random.default_rng(0)
+                boots = [d[rng.integers(len(d), size=len(d))].mean() for _ in range(args.boot)]
+                res[key] = {"n": len(d), "diff": float(d.mean()), "ci": np.quantile(boots, [0.025, 0.975]).tolist()}
         out["models"][name] = res
         print(f"\n{name}")
         for sub in subs:
             if sub in res:
                 print(f"  {sub:8s} " + "  ".join(f"n{n} {res[sub][str(n)]['log_loss']:.4f}/{res[sub][str(n)]['auc']:.3f}"
                                                  for n in STATES))
+        if "vs_base_n11" not in res:
+            continue
         v = res["vs_base_n11"]
         print(f"  n11 对基准 {v['diff']:+.4f}（95% {v['ci'][0]:+.4f} ~ {v['ci'][1]:+.4f}，{v['n']} 场）")
     if args.json:

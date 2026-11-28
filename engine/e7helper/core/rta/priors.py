@@ -1,7 +1,9 @@
 """选秀推荐用的数据先验（B14c）：随包 `assets/data/rta/priors.json`，由 `e7helper rta priors` 从训练快照生成。
 
 模型自己给不了的几样，按真实对局的频率算：
-- 每名英雄在训练数据里被选的次数：判断「冷门」（被选 < 1000 次的，模型的搭档 / 克制项学得不准，B14b 审核发现）；
+- 每名英雄在正式赛季里被选的次数：人气（界面排序、默认英雄池）；B14j2 起「冷门」改看模型清单里的训练次数（`training_picks`）；
+- 按英雄补采的对局（快照 `--extra`，B14j1）里这几名英雄的选取 / 预禁（`supplement`，B14j2 审核）：选取次数按补采赛季的选取率
+  折成整个正式赛季的量，只给界面排序用（`Priors.popularity` / `preban_rate`），不并进上面的次数；
 - 预禁组合的频率（双方 ≥ 优胜者，先手方 / 后手方分开）：预禁没有模型头，用它当对手预禁的分布和我方候选的先验；
 - 后禁率（双方 ≥ 优胜者，一名英雄可被禁（不在保护位）时被禁的比例）：后禁矩阵里对方会禁谁的期望；
 - 一方第 k 手（k = 0…4）各英雄被选的次数（B14g2，`speed.slot_counts`）：算先动概率时补还没选的那几手（`speed.FirstCalc`）。
@@ -33,10 +35,12 @@ def bundled_path() -> Path:
 
 
 def build(ds, source: str = "") -> dict:
-    """训练快照（`dataset.Dataset`）→ priors.json 的内容。被选次数用全部对局（和随包模型的训练数据一致），
-    预禁和后禁只看双方 ≥ 优胜者的。"""
-    picks = encode.pick_counts(ds.tokens, ds.codes)
-    champ = ds.champion_plus()
+    """训练快照（`dataset.Dataset`）→ priors.json 的内容。只统计正式赛季；按英雄补采的对局会扭曲频率。
+    预禁和后禁只看正式赛季里双方 ≥ 优胜者的对局。"""
+    official = ds.extra == 0
+    tokens = ds.tokens[official]
+    picks = encode.pick_counts(tokens, ds.codes)
+    champ = ds.champion_plus() & official
     tok = ds.tokens[champ]
     preban: dict[str, dict] = {}
     for side, (a, b) in encode.PREBAN_POS.items():
@@ -57,12 +61,42 @@ def build(ds, source: str = "") -> dict:
     return {
         "format": 1, "built": time.strftime("%Y-%m-%d %H:%M:%S"), "source": source,
         "dataset": {k: ds.meta.get(k) for k in ("season", "until", "first_day", "last_day", "kept")},
-        "matches": int(len(ds)), "champion_plus": int(champ.sum()),
+        "matches": len(tokens), "champion_plus": int(champ.sum()),
         "picks": dict(sorted(picks.items(), key=lambda kv: -kv[1])),
         "preban": preban,
         "postban": {ds.codes[h]: [int(banned[h]), int(n)] for h, n in bannable.most_common()},
-        "slots": [dict(sorted(c.items(), key=lambda kv: -kv[1])) for c in slot_counts(ds.tokens, ds.codes)],
+        "slots": [dict(sorted(c.items(), key=lambda kv: -kv[1])) for c in slot_counts(tokens, ds.codes)],
+        "supplement": supplement(ds, len(tokens)),
     }
+
+
+def supplement(ds, official_matches: int) -> dict[str, dict]:
+    """按英雄补采的对局（`ds.extra`，B14j1 的 `--extra`）→ 每名补采英雄在补采赛季里的选取 / 预禁。
+
+    补采的对局都含这几名英雄，不能直接数（会把她们和同场的英雄都数多）；分母用快照记下的补采赛季一共多少场
+    （`meta["extra_seen"]`）。`equiv_picks` = 选取率 × 正式赛季场数，和正式赛季的被选次数可比，界面排序用；
+    `preban_rate` = 一方预禁她的比例，口径同 `/rta/priors` 的 `preban`。没有补采时返回 {}。"""
+    rows = ds.extra != 0
+    if not rows.any():
+        return {}
+    seen = {s: sum(days.values()) for s, days in (ds.meta.get("extra_seen") or {}).items()}
+    totals: Counter = Counter()
+    seasons: dict[str, list[str]] = {}
+    for season, codes in (ds.meta.get("extra") or {}).items():
+        for c in codes:
+            totals[c] += seen.get(season, 0)
+            seasons.setdefault(c, []).append(season)
+    tok = ds.tokens[rows]
+    picked = encode.pick_counts(tok, ds.codes)
+    prebans = tok[:, [p for pair in encode.PREBAN_POS.values() for p in pair]]
+    out = {}
+    for c, total in totals.items():
+        if not total or c not in ds.codes:
+            continue
+        n, k = int(picked.get(c, 0)), int((prebans == ds.codes.index(c)).sum())
+        out[c] = {"seasons": seasons[c], "matches": int(total), "picks": n, "prebans": k,
+                  "equiv_picks": round(n / total * official_matches), "preban_rate": round(k / (2 * total), 5)}
+    return out
 
 
 @dataclass
@@ -81,6 +115,16 @@ class Priors:
 
     def pick_count(self, code: str | None) -> int:
         return int(self.picks.get(code or "", 0))
+
+    @property
+    def supplement(self) -> dict[str, dict]:
+        """按英雄补采的英雄（B14j2 审核）；旧文件没有 = {}。"""
+        return self.meta.get("supplement") or {}
+
+    def popularity(self, code: str | None) -> int:
+        """界面排序用的被选次数：正式赛季的，补采英雄取它和折成整季的量（`equiv_picks`）中大的那个。"""
+        sup = self.supplement.get(code or "")
+        return max(self.pick_count(code), int(sup["equiv_picks"]) if sup else 0)
 
     def preban_pairs(self, side: str) -> list[tuple[tuple[str, str], float]]:
         """这一方（F / S）的预禁组合和占比，从多到少。"""

@@ -91,7 +91,7 @@ function PoolBody({ data, codes, initial, initialDefault }: {
     if (await confirmDialog("清空英雄池", `去掉全部 ${pool.length} 名英雄和填的速度？一名都不勾时推荐全部英雄。`, "清空", true)) change([]);
   };
   const reset = async () => {
-    if (!await confirmDialog("恢复默认", "换成本赛季最常被选的英雄，去掉你勾的和填的速度？", "恢复默认", true)) return;
+    if (!await confirmDialog("恢复默认", "恢复赛季默认名单，并清除自选英雄和已填速度？", "恢复默认", true)) return;
     setIsDefault(true);
     saver.change(RESET);
     saver.flush();
@@ -130,7 +130,7 @@ function PoolBody({ data, codes, initial, initialDefault }: {
           <SaveStatus status={status} />
         </header>
         <p className="flex-none px-1 text-xs leading-relaxed text-faint">
-          {isDefault && <span className="block text-muted">还没设置过，先用本赛季最常被选的英雄。</span>}
+          {isDefault && <span className="block text-muted">当前使用赛季默认名单，可在左侧调整。</span>}
           速度可以不填，按段位的常见速度算。
         </p>
         <div className="min-h-0 flex-1 overflow-auto">
