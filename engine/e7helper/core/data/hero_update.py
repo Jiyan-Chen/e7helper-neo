@@ -8,9 +8,13 @@ Fribbels 优化器仓库 https://github.com/fribbels/Fribbels-Epic-7-Optimizer�
 国内直连 raw.githubusercontent.com 不稳定，依次试 GitHub 原地址和 jsDelivr 镜像。
 
 e7.wiki（国服中文站，B13 审核后用户同意用它的公开数据）：
-- `admin.e7.wiki/api/open/epicseven/hero/card-list`：全部英雄的中文名、昵称（含拼音）、更新时间；
+- `e7.wiki/api/v2/public/characters`：全部英雄的中文名、昵称（含拼音）、更新时间；
+- `e7.wiki/api/v2/public/artifacts?page=&pageSize=`：神器的中文名、英文名、图标名（分页，每页最多 100）；
 - `assets2.e7.wiki/static/heroes/<slug>.json`：技能、角色奉献、专属装备等（转换见 hero_detail.py）；
   slug 就是 Fribbels 的 `_id`。角色列表里的更新时间没变就不重新下载。
+  2026-11 e7.wiki 改版（B14j3 发现）：原来的 `admin.e7.wiki/api/open/epicseven/hero/card-list` 和
+  `.../artifact/artifact-list` 返回 404，换成上面两个新接口。新接口的昵称是 JSON 数组字符串、更新时间是 ISO 写法
+  （钟点和原来一样），`_norm_card` 统一成原来的写法，已经下载的详情不用全部重下。
 e7.wiki 连不上时只更新 Fribbels 那部分，名字用 Fribbels 的简中名。
 
 刚出的英雄 Fribbels 往往要晚几天才有（B14h：兔女郎名侦探茉萝），e7.wiki 角色列表里有、Fribbels 还没有的
@@ -51,11 +55,13 @@ HERODATA_PATH = "data/cache/herodata.json"
 ARTIFACTDATA_PATH = "data/cache/artifactdata.json"
 ZH_PATH = "data/locales/zh/translation.json"
 ICON_PATH = "data/cachedimages/{code}_s.png"
-WIKI_CARDS_URL = "https://admin.e7.wiki/api/open/epicseven/hero/card-list"
+WIKI_CARDS_URL = "https://e7.wiki/api/v2/public/characters"
 WIKI_ASSETS = "https://assets2.e7.wiki"
 WIKI_HERO_PATH = "/static/heroes/{slug}.json"
 WIKI_AVATAR = WIKI_ASSETS + "/static/avatar/{code}_s.webp"
-WIKI_ARTIFACTS_URL = "https://admin.e7.wiki/api/open/epicseven/artifact/artifact-list"
+WIKI_ARTIFACTS_URL = "https://e7.wiki/api/v2/public/artifacts"
+WIKI_ARTIFACTS_PAGE = 100  # 神器列表每页多少件（接口最多给 100）
+WIKI_ARTIFACTS_MAX_PAGES = 20  # 页数的上限：接口的 totalPages 不对时别一直翻
 WIKI_ARTIFACT_ICON = WIKI_ASSETS + "/arts/assets/item_arti/{icon}.png"
 STATS_KEY = "lv60SixStarFullyAwakened"
 HERO_CODE_PREFIX = "c"  # 可以抽到的英雄；m 开头的是愚人节的怪物英雄
@@ -113,8 +119,9 @@ def _aliases(card: dict | None, name: str) -> list[str]:
     if not card:
         return []
     out: list[str] = []
-    for a in str(card.get("nicknames") or "").replace("，", ",").split(","):
-        a = a.strip()
+    raw = card.get("nicknames")
+    for a in raw if isinstance(raw, list) else str(raw or "").replace("，", ",").split(","):
+        a = str(a).strip()
         if a and a != name and a not in out:
             out.append(a)
     return out
@@ -189,7 +196,7 @@ def convert_artifacts(artifactdata: dict, zh: dict, wiki: list[dict] | None = No
     by_en, by_zh = {}, {}
     for a in wiki or []:
         if isinstance(a, dict) and a.get("icon"):
-            by_en.setdefault(name_key(str(a.get("name_en") or "")), a["icon"])
+            by_en.setdefault(name_key(str(a.get("name_en") or a.get("nameEn") or "")), a["icon"])
             by_zh.setdefault(name_key(str(a.get("name") or "")), a["icon"])
     out = {}
     for en, v in artifactdata.items():
@@ -250,12 +257,53 @@ def _read_detail(rel: str, dirs: Iterable[Path]) -> HeroDetail | None:
     return best
 
 
+def _norm_card(card: dict) -> dict:
+    """e7.wiki 新接口（2026-11 改版）的一张卡片 → 原来的写法。
+
+    - 昵称：新的是 JSON 数组字符串 `["a","b"]`，解成列表（原来的逗号分隔字符串照旧，见 `_aliases`）；
+    - 更新时间：新的是 `2026-04-08T15:29:25.000Z`，原来是 `2026-04-08 15:29:25`——钟点一样（核对过 388 名），
+      只是写法不同；统一成原来的，否则详情里存的 `source_updated` 全都对不上、要全部重下。
+    """
+    out = dict(card)
+    nick = out.get("nicknames")
+    if isinstance(nick, str) and nick.lstrip().startswith("["):
+        try:
+            nick = json.loads(nick)
+        except ValueError:
+            pass
+        if isinstance(nick, list):
+            out["nicknames"] = nick
+    updated = out.get("update_time")
+    if isinstance(updated, str) and "T" in updated:
+        out["update_time"] = updated.replace("T", " ")[:19]
+    return out
+
+
 def _fetch_cards(fetch: Fetch) -> dict[str, dict]:
     raw = json.loads(fetch(WIKI_CARDS_URL))
     data = raw.get("data") if isinstance(raw, dict) else None
     if not isinstance(data, list) or not data:
         raise UpdateError("e7.wiki 角色列表格式不对")
-    return {c["face_id"]: c for c in data if isinstance(c, dict) and c.get("face_id")}
+    return {c["face_id"]: _norm_card(c) for c in data if isinstance(c, dict) and c.get("face_id")}
+
+
+def _fetch_wiki_artifacts(fetch: Fetch) -> list[dict]:
+    """e7.wiki 神器列表（分页）：一页页取到 `meta.totalPages`。"""
+    out: list[dict] = []
+    page, pages = 1, 1
+    while page <= min(pages, WIKI_ARTIFACTS_MAX_PAGES):
+        raw = json.loads(fetch(f"{WIKI_ARTIFACTS_URL}?page={page}&pageSize={WIKI_ARTIFACTS_PAGE}"))
+        data = raw.get("data") if isinstance(raw, dict) else None
+        if not isinstance(data, list):
+            raise UpdateError("e7.wiki 神器列表格式不对")
+        out += [a for a in data if isinstance(a, dict)]
+        meta = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
+        try:
+            pages = int(meta.get("totalPages") or 1)
+        except (TypeError, ValueError):
+            pages = 1
+        page += 1
+    return out
 
 
 def update_heroes(target: Path, current: HeroFile | None, *, fetch: Fetch | None = None,
@@ -338,8 +386,7 @@ def _update_artifacts(target: Path, dirs: Sequence[Path], fetch: Fetch, zh: dict
     wiki_list = None
     if wiki:
         try:
-            raw = json.loads(fetch(WIKI_ARTIFACTS_URL))
-            wiki_list = raw.get("data") if isinstance(raw, dict) else None
+            wiki_list = _fetch_wiki_artifacts(fetch)
         except (UpdateError, ValueError) as e:
             log.warning("e7.wiki 神器列表下载失败，图标名沿用现有的：%s", e)
     try:

@@ -442,11 +442,12 @@ WIKI_RAW = {
         {"slot": 4, "name": "多出来的"},
     ],
 }
+# e7.wiki 新接口（2026-11 改版）的写法：昵称是 JSON 数组字符串、更新时间是 ISO；MORO_CARD 留着原来的写法
 CARDS = [
-    {"face_id": "c2111", "code": "solitaria-of-the-snow", "name": "雪国的苏莉塔妮亚", "nicknames": "星法,xingfa",
-     "update_time": "2026-05-03 23:15:50"},
-    {"face_id": "c1191", "code": "mei-lin", "name": "梅铃", "nicknames": "meiling,梅林,梅铃",
-     "update_time": "2026-10-09 22:47:24"},
+    {"face_id": "c2111", "code": "solitaria-of-the-snow", "name": "雪国的苏莉塔妮亚", "nicknames": '["星法","xingfa"]',
+     "update_time": "2026-05-03T23:15:50.000Z"},
+    {"face_id": "c1191", "code": "mei-lin", "name": "梅铃", "nicknames": '["meiling","梅林","梅铃"]',
+     "update_time": "2026-10-09T22:47:24.000Z"},
 ]
 ARTIFACTDATA = {"Fairy Tale for a Nightmare": {"code": "efm19", "name": "Fairy Tale for a Nightmare"},
                 "Abyssal Crown": {"code": "efm05"}}
@@ -457,11 +458,14 @@ WIKI_ICONS = ("/static/exclusive/icon_eq_exclusive_c2111.webp", "/static/skills/
 
 def _wiki_fetch(herodata=None, cards=None):
     f = FakeFetch(herodata, ZH_ART)
-    f.files[hero_update.WIKI_CARDS_URL] = json.dumps({"code": 1000, "data": cards or CARDS}, ensure_ascii=False).encode()
+    f.files[hero_update.WIKI_CARDS_URL] = json.dumps({"data": cards or CARDS}, ensure_ascii=False).encode()
     f.files[hero_update.ARTIFACTDATA_PATH] = json.dumps(ARTIFACTDATA).encode()
-    # e7.wiki 神器列表：英文名大小写 / 标点不同也能对上
-    f.files[hero_update.WIKI_ARTIFACTS_URL] = json.dumps({"data": [
-        {"name": "深渊王冠", "name_en": "abyssal crown", "icon": "icon_art5_5"}]}, ensure_ascii=False).encode()
+    # e7.wiki 神器列表（分页，两页）：英文名大小写 / 标点不同也能对上
+    page = hero_update.WIKI_ARTIFACTS_URL + "?page={}&pageSize=" + str(hero_update.WIKI_ARTIFACTS_PAGE)
+    f.files[page.format(1)] = json.dumps({"data": [{"name": "别的神器", "nameEn": "Other", "icon": "icon_art9_9"}],
+                                          "meta": {"page": 1, "totalPages": 2}}, ensure_ascii=False).encode()
+    f.files[page.format(2)] = json.dumps({"data": [{"name": "深渊王冠", "nameEn": "abyssal crown", "icon": "icon_art5_5"}],
+                                          "meta": {"page": 2, "totalPages": 2}}, ensure_ascii=False).encode()
     for c in cards or CARDS:
         f.files[hero_update.WIKI_ASSETS + f"/static/heroes/{c['code']}.json"] = json.dumps(
             WIKI_RAW, ensure_ascii=False).encode()
@@ -525,7 +529,7 @@ def test_update_with_wiki(tmp_path):
     assert not res2.changed and res2.details == 0 and res2.detail_icons == 0
     assert not any("/static/" in c for c in fetch2.calls)
     # 只有梅铃的更新时间变了：只重下这一份
-    cards = [dict(CARDS[0]), {**CARDS[1], "update_time": "2026-10-20 00:00:00"}]
+    cards = [dict(CARDS[0]), {**CARDS[1], "update_time": "2026-10-20T00:00:00.000Z"}]
     fetch3 = _wiki_fetch(_herodata_with_slugs(), cards=cards)
     res3 = update_heroes(tmp_path, file, fetch=fetch3)
     assert res3.details == 1
@@ -540,6 +544,7 @@ def test_update_wiki_down_keeps_names(tmp_path):
     assert {h.code: h.name for h in read_hero_file(tmp_path / "heroes.json").heroes}["c1191"] == "梅铃"
 
 
+# 原来接口的写法（逗号分隔的昵称、空格分隔的时间）也照样能读
 MORO_CARD = {"face_id": "c2187", "code": "bunny-girl-great-detective-moro", "name": "兔女郎名侦探茉萝",
              "nicknames": "moluo,茉萝", "attribute": "light", "role": "assassin", "rarity": 5, "zodiac": "maiden",
              "update_time": "2026-10-30 14:26:23"}
