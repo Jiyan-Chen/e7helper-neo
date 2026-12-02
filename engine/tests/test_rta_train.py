@@ -291,3 +291,200 @@ def test_evaluate_run_first_report(ds, tmp_path):
     first = np.load(tmp_path / "run" / "eval-test-first.npy")
     assert first.shape == (res["n"], 12) and (tmp_path / "run" / "eval-test-first-ref.npy").exists()
     json.loads((tmp_path / "run" / "eval-test.json").read_text(encoding="utf-8"))  # 能存成 JSON（没有数组）
+
+
+# —— B14i1：后禁头、因子分解机后禁后单独参数 ——
+
+def test_bannable_slots():
+    """每一方可禁的 4 手：这一方按顺序的第 1、2、4、5 手（第 3 手是保护位）。"""
+    assert encode.BANNABLE == {"F": [0, 3, 7, 8], "S": [1, 2, 6, 9]}
+    assert all(len(set(v)) == 4 for v in encode.BANNABLE.values())
+
+
+def test_ban_targets(batch):
+    vocab, h, _, _ = batch
+    tgt, ok = nets.ban_targets(h)
+    assert ok.all()  # 合成数据每场双方都禁了可禁的一手
+    picks = h[:, encode.PICK_POS:encode.PICK_POS + encode.N_PICKS]
+    for i in range(8):
+        for j, side in enumerate("FS"):
+            assert picks[i, encode.BANNABLE[side][tgt[i, j]]] == h[i, encode.BAN_POS[side]]
+    bad = h[:4].clone()
+    bad[0, encode.BAN_POS["F"]] = encode.PAD  # 没填
+    bad[1, encode.BAN_POS["F"]] = picks[1, 4]  # 先手方的保护位（第 5 手 = 先手方第 3 手）
+    bad[2, encode.PICK_POS + encode.BANNABLE["S"][0]] = encode.UNK  # 后手方两手都是 UNK、被禁的也是 UNK：对不上是哪一个
+    bad[2, encode.PICK_POS + encode.BANNABLE["S"][1]] = encode.UNK
+    bad[2, encode.BAN_POS["S"]] = encode.UNK
+    _, ok2 = nets.ban_targets(bad)
+    assert ok2.tolist() == [[False, True], [False, True], [True, False], [True, True]]
+    # 均匀的后禁 logit：交叉熵 = log 4，不能用的标签不算
+    assert nets.ban_loss(torch.zeros(4, 10), *nets.ban_targets(bad)).item() == pytest.approx(math.log(4), rel=1e-6)
+
+
+@pytest.mark.parametrize("kind", ["transformer", "hybrid"])
+@pytest.mark.parametrize("wide", [0, 4])
+def test_ban_head_shapes_and_loss(batch, heads32, kind, wide):
+    vocab, h, c, y = batch
+    torch.manual_seed(0)
+    model = nets.build(kind, vocab.size, vocab.n_rules, d=16, layers=1, k=4, ban=True, ban_wide=wide).eval()
+    assert model.has_ban and len(model(h, c)) == 3
+    win, pick, ban = model.predict(h, c, ban=True)
+    assert ban.shape == (32, encode.N_PICKS)
+    assert len(model.predict(h, c)) == 2 and torch.equal(model.predict(h, c)[0], win)  # 默认照旧两项
+    parts = nets.train_losses(model, h, c, y, vocab.size, heads32, nets.ban_targets(h))
+    assert parts["ban"].item() == pytest.approx(math.log(4), abs=0.05)  # 刚建好的后禁头接近均匀
+    wl, pc, _, _ = nets.losses(model, h, c, y, vocab.size, heads32)
+    assert torch.isclose(wl, parts["win"]) and torch.isclose(pc, parts["pick"])
+
+
+@pytest.mark.parametrize("wide", [0, 4])
+def test_ban_head_sees_only_picks(batch, wide):
+    """后禁头不能看到被禁的是谁（位置 15 / 16）：改了它们输出不变；改了选秀的一手输出会变。"""
+    vocab, h, c, _ = batch
+    torch.manual_seed(0)
+    model = nets.build("hybrid", vocab.size, vocab.n_rules, d=16, layers=1, k=4, ban=True, ban_wide=wide).eval()
+    with torch.no_grad():
+        model.ban.bias.weight.normal_()
+        _, _, ban = model.predict(h, c, ban=True)
+        h2 = h.clone()
+        h2[:, [encode.BAN_POS["F"], encode.BAN_POS["S"]]] = encode.UNK
+        assert torch.allclose(model.predict(h2, c, ban=True)[2], ban)
+        h3 = h.clone()
+        h3[:, encode.PICK_POS + 1] = encode.UNK
+        assert not torch.allclose(model.predict(h3, c, ban=True)[2], ban)
+
+
+def test_models_without_ban_head(batch):
+    vocab, h, c, y = batch
+    for kind in nets.MODELS:
+        model = nets.build(kind, vocab.size, vocab.n_rules, d=16, layers=1, k=4)
+        assert not model.has_ban
+        parts = nets.train_losses(model, h, c, y, vocab.size, None, nets.ban_targets(h))
+        assert parts["ban"] is None and torch.isfinite(parts["win"])
+
+
+def test_fm_post_sep_only_changes_postban(batch):
+    """post_sep：另一套参数只影响后禁后（n = 11）；原来那套只影响 n = 0…10。不开时没有第二套参数，state_dict 和以前一样。"""
+    vocab, h, c, _ = batch
+    torch.manual_seed(0)
+    plain = nets.FactorizationMachine(vocab.size, vocab.n_rules, k=4, grades=False, first=True)
+    assert plain.post_params is None
+    assert {k.split(".")[0] for k in plain.state_dict()} == {"bias", "strength", "v", "u", "w", "first", "coef",
+                                                             "member_f", "member_s"}
+    model = nets.FactorizationMachine(vocab.size, vocab.n_rules, k=4, grades=False, first=True, post_sep=True).eval()
+    with torch.no_grad():
+        base, _ = model.predict(h, c)
+        for emb in (model.post_params.strength, model.post_params.v):
+            emb.weight.add_(0.3)
+        moved, _ = model.predict(h, c)
+        assert torch.equal(moved[:, :encode.POSTBAN], base[:, :encode.POSTBAN])
+        assert not torch.allclose(moved[:, encode.POSTBAN], base[:, encode.POSTBAN])
+        model.strength.weight.add_(0.3)
+        model.u.weight.add_(0.3)
+        again, _ = model.predict(h, c)
+        assert torch.equal(again[:, encode.POSTBAN], moved[:, encode.POSTBAN])
+        assert not torch.allclose(again[:, 1:encode.POSTBAN], moved[:, 1:encode.POSTBAN])
+    hy = nets.build("hybrid", vocab.size, vocab.n_rules, d=16, layers=1, k=4, post_sep=True)
+    assert hy.fm.post_params is not None
+
+
+def test_ban_head_learns_and_evaluates(tmp_path):
+    """合成数据改成「每一方总是禁可禁 4 手里编号最大的英雄」：后禁头学得到（第一名命中远高于瞎猜 25%），
+    run 名字、验证记录、评估都带后禁的指标；整体后禁率的对照照样有。"""
+    ds = synthetic_dataset()
+    for side in "FS":
+        cand = ds.tokens[:, [encode.PICK_POS + k for k in encode.BANNABLE[side]]]
+        ds.tokens[:, encode.BAN_POS[side]] = cand.max(axis=1)
+    cfg = fit.TrainConfig(model="hybrid", d=16, layers=1, heads=2, k=4, epochs=4, batch=64, lr=5e-3, test_days=6,
+                          val_days=6, min_picks=1, warmup=5, device="cpu", ban_lam=1.0, ban_wide=4, post_sep=True,
+                          log_every=10)
+    assert cfg.run_name() == "hy-d16-L1-lam1-ban1-post"
+    result = fit.train(ds, cfg, out_dir=tmp_path / "run")
+    v = result["best_val"]
+    assert v["ban"]["top1"] > 0.6 and v["ban"]["ce"] < 1.2
+    lines = [json.loads(line) for line in (tmp_path / "run" / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert any(line["kind"] == "step" and line["ban"] is not None for line in lines)
+    model, _, ckpt = fit.load_run(tmp_path / "run")
+    assert model.has_ban and model.fm.post_params is not None and ckpt["config"]["ban_lam"] == 1.0
+    from e7helper.core.rta.speed import SpeedTable
+
+    hist = lambda k: [0] * k + [1000] + [0] * (9 - k)  # noqa: E731
+    table = SpeedTable.from_hists({f"c{i}": {"legend": hist(i % 10)} for i in range(40)}, jitter=5.0)
+    res = evaluate.evaluate_run(tmp_path / "run", ds, "test", speed_table=table)
+    assert res["ban"]["top1"] > 0.6 and res["ban"]["n"] == 2 * res["n"]
+    assert res["arch"] == {"ban_lam": 1.0, "ban_wide": 4, "ban_detach": False, "post_sep": True,
+                           "post_residual": False}
+    # 整体后禁率学不到「4 手里编号最大的」（同一名英雄有时最大有时不是），比后禁头差
+    assert res["ban_rate"]["n"] == res["ban"]["n"] and res["ban_rate"]["ce"] > res["ban"]["ce"]
+
+
+def test_ban_rates_counts():
+    ds = synthetic_dataset(n=200)
+    vocab = ds.vocab(np.arange(len(ds)), min_picks=1)
+    heroes = ds.encode(vocab)["heroes"]
+    rate = evaluate.ban_rates(heroes, vocab.size)
+    tgt, ok = nets.ban_targets(torch.as_tensor(heroes))
+    cand = torch.as_tensor(heroes)[:, encode.PICK_POS:encode.PICK_POS + 10][:, nets.BAN_CAND]
+    hero = int(cand[0, 0, 0])
+    seen = int((cand[ok] == hero).sum())
+    banned = int((cand.gather(-1, tgt[..., None]).squeeze(-1)[ok] == hero).sum())
+    assert rate[hero] == pytest.approx((banned + 5) / (seen + 20))
+    assert rate[encode.PAD] == pytest.approx(5 / 20)  # 没出现过的 = 先验
+
+
+def test_old_runs_load_without_ban(ds, tmp_path):
+    """B14i1 之前的 run（设置里没有 ban_lam / ban_wide / post_sep）：没有后禁头、因子分解机不分后禁后。"""
+    cfg = fit.TrainConfig(model="hybrid", d=16, layers=1, heads=2, k=4, epochs=1, batch=64, test_days=6, val_days=6,
+                          min_picks=1, device="cpu")
+    fit.train(ds, cfg, out_dir=tmp_path / "old")
+    ckpt = torch.load(tmp_path / "old" / "best.pt", weights_only=False)
+    for key in ("ban_lam", "ban_wide", "post_sep"):
+        del ckpt["config"][key]
+    torch.save(ckpt, tmp_path / "old" / "best.pt")
+    model, _, ckpt = fit.load_run(tmp_path / "old")
+    assert not model.has_ban and model.fm.post_params is None and ckpt["config"]["ban_lam"] == 0.0
+
+
+@pytest.mark.parametrize("detach", [False, True])
+def test_ban_detach_keeps_transformer_untouched(batch, detach):
+    """ban_detach：后禁损失的梯度到不了 Transformer（各层、英雄嵌入），只更新后禁头自己的参数；不 detach 时会传回去。"""
+    vocab, h, c, _ = batch
+    torch.manual_seed(0)
+    model = nets.build("hybrid", vocab.size, vocab.n_rules, d=16, layers=1, k=4, ban=True, ban_wide=4, ban_detach=detach)
+    _, _, ban = model.predict(h, c, ban=True)
+    nets.ban_loss(ban, *nets.ban_targets(h)).backward()
+    touched = lambda ps: any(p.grad is not None and p.grad.abs().sum() > 0 for p in ps)  # noqa: E731
+    assert touched(model.blocks.parameters()) != detach
+    assert touched([model.hero.weight]) != detach
+    assert touched([model.ban.proj.weight]) and touched([model.ban.a.weight]) and touched([model.ban.bias.weight])
+    assert not touched(model.fm.parameters())  # 胜率的宽部分本来就和后禁无关
+    cfg = fit.TrainConfig(model="hybrid", ban_lam=1.0, ban_detach=detach, post_sep=True)
+    assert cfg.run_name() == "hy-d64-L2-lam1-ban1" + ("-detach" if detach else "") + "-post"
+
+
+def test_fm_post_residual(batch):
+    """post_residual：n11 = 原来那套 + 增量。增量只动 n11；原来那套 n0…n11 都动（n11 照样训练共用参数）；
+    增量全是 0 时和不分开的因子分解机一样。"""
+    vocab, h, c, _ = batch
+    torch.manual_seed(0)
+    model = nets.FactorizationMachine(vocab.size, vocab.n_rules, k=4, grades=False, first=True, post_sep=True,
+                                      post_residual=True).eval()
+    plain = nets.FactorizationMachine(vocab.size, vocab.n_rules, k=4, grades=False, first=True).eval()
+    with torch.no_grad():
+        plain.load_state_dict({k: v for k, v in model.state_dict().items() if not k.startswith("post_params.")})
+        for emb in (model.post_params.strength, model.post_params.v, model.post_params.u, model.post_params.w):
+            emb.weight.zero_()
+        assert torch.allclose(model.predict(h, c)[0], plain.predict(h, c)[0])
+        base, _ = model.predict(h, c)
+        # 随机扰动（每名英雄加同一个常数在 4 打 4 的 n11 上会抵消）
+        model.post_params.strength.weight.add_(0.3 * torch.randn_like(model.post_params.strength.weight))
+        moved, _ = model.predict(h, c)
+        assert torch.equal(moved[:, :encode.POSTBAN], base[:, :encode.POSTBAN])
+        assert not torch.allclose(moved[:, encode.POSTBAN], base[:, encode.POSTBAN])
+        model.strength.weight.add_(0.3 * torch.randn_like(model.strength.weight))
+        again, _ = model.predict(h, c)
+        assert not torch.allclose(again[:, encode.POSTBAN], moved[:, encode.POSTBAN])  # 原来那套也算进 n11
+        assert not torch.allclose(again[:, 1:encode.POSTBAN], moved[:, 1:encode.POSTBAN])
+    assert fit.TrainConfig(model="hybrid", post_sep=True, post_residual=True).run_name() == "hy-d64-L2-lam1-postres"
+    hy = nets.build("hybrid", vocab.size, vocab.n_rules, d=16, layers=1, k=4, post_sep=True, post_residual=True)
+    assert hy.fm.post_residual

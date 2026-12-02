@@ -65,6 +65,11 @@ FIRST_HEADS = ("F", "S", "U")
 HEAD_F, HEAD_S, HEAD_U = range(3)
 N_HEADS = len(FIRST_HEADS)
 
+# 后禁（B14i1）：每一方能被对方后禁的 4 手（整局第几手，0 起；每边按顺序的第 3 手是保护位）。
+# 后禁头的输出 ban_logits [B, 10] 按整局第几手排，用的时候在每一方这 4 手上归一。
+SIDE_PICKS = {s: [k for k, x in enumerate(rules.PICK_ORDER) if x == s] for s in rules.SIDES}
+BANNABLE = {s: [k for i, k in enumerate(SIDE_PICKS[s]) if i != rules.PROTECTED_SLOT] for s in rules.SIDES}
+
 
 def first_head(first_mover: int) -> int:
     """快照的 first_mover（1 = 先手方先动、0 = 后手方、-1 = 不知道）→ 胜率头的编号。"""

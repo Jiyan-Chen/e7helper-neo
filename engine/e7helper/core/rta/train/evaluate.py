@@ -5,6 +5,9 @@ B14g 起胜率头分三种「谁先动」：评估同时给
 - `win_unknown`：「不知道谁先动」的头，全部对局；
 - `win_first` / `win_first_u`：知道谁先动的对局上，用实际先动方那个头 / 用「不知道」的头（看知道谁先动能好多少）；
 - `first_gap`：先动 / 后动两种胜率的差按阵容的分布。
+
+B14i1 有后禁头的模型另给 `ban`：后禁头和「每名英雄的整体后禁率」（训练集里数的，搜索现在的做法）在同一批对局上的
+交叉熵 / 第一名命中 / 实际被禁的那名平均给了多少，每场两个样本（先手方、后手方各一个）。
 """
 
 from __future__ import annotations
@@ -59,19 +62,67 @@ class PickStats:
         return out
 
 
+class BanStats:
+    """后禁预测的累计：样本数、交叉熵和、第一名命中数、实际被禁那名的概率和。"""
+
+    def __init__(self):
+        self.n = 0.0
+        self.ce = 0.0
+        self.top1 = 0.0
+        self.p = 0.0
+
+    def add(self, logp: torch.Tensor, tgt: torch.Tensor, ok: torch.Tensor) -> None:
+        """logp [B, 2, 4]（每一方可禁 4 手的对数概率）、tgt / ok [B, 2]（`nets.ban_targets`）。"""
+        lt = logp.gather(-1, tgt[..., None]).squeeze(-1)
+        w = ok.double()
+        self.n += float(w.sum())
+        self.ce += float((-lt.double() * w).sum())
+        self.top1 += float(((logp.argmax(-1) == tgt).double() * w).sum())
+        self.p += float((lt.double().exp() * w).sum())
+
+    def summary(self) -> dict:
+        n = max(self.n, 1.0)
+        return {"n": int(self.n), "ce": self.ce / n, "top1": self.top1 / n, "p_true": self.p / n}
+
+
+def ban_rates(heroes: np.ndarray, size: int, prior: tuple[float, float] = (5.0, 20.0)) -> np.ndarray:
+    """每名英雄的整体后禁率 [V]（训练集：在可禁的 4 手里出现时被禁的比例，(被禁 + 5) / (出现 + 20) 平滑；
+    和 11-13 原型 ban.py 同一口径）。"""
+    h = torch.as_tensor(heroes)
+    tgt, ok = nets.ban_targets(h)
+    cand = h[:, encode.PICK_POS:encode.PICK_POS + encode.N_PICKS][:, nets.BAN_CAND]  # [N, 2, 4]
+    seen = np.bincount(cand[ok].reshape(-1).numpy(), minlength=size).astype(float)
+    banned = np.bincount(cand.gather(-1, tgt[..., None]).squeeze(-1)[ok].numpy(), minlength=size).astype(float)
+    return (banned + prior[0]) / (seen + prior[1])
+
+
 @torch.no_grad()
 def infer(model: torch.nn.Module, heroes: np.ndarray, ctx: np.ndarray, size: int, *, device: str = "cpu",
-          batch: int = 4096, pop: np.ndarray | None = None) -> dict:
-    """整份数据推理：win [N, 12] 的 logit；有选人头 / 给了热度表时返回选人指标。"""
+          batch: int = 4096, pop: np.ndarray | None = None, ban_rate: np.ndarray | None = None) -> dict:
+    """整份数据推理：win [N, 12] 的 logit；有选人头 / 给了热度表时返回选人指标；有后禁头时返回后禁指标（`ban`），
+    给了整体后禁率（`ban_rates`）时另给同一批对局上的对照（`ban_rate`）。"""
     model.eval()
     wins = []
     picks, pops = PickStats(), PickStats()
+    bans, ban_base = BanStats(), BanStats()
+    has_ban = getattr(model, "has_ban", False)
     pop_t = torch.as_tensor(pop, dtype=torch.float32, device=device) if pop is not None else None
+    rate_t = torch.as_tensor(np.log(ban_rate), dtype=torch.float32, device=device) if ban_rate is not None else None
     for s in range(0, len(heroes), batch):
         h = torch.as_tensor(heroes[s:s + batch], device=device)
         c = torch.as_tensor(ctx[s:s + batch], device=device)
-        win, pick = model.predict(h, c)
+        if has_ban:
+            win, pick, ban = model.predict(h, c, ban=True)
+        else:
+            (win, pick), ban = model.predict(h, c), None
         wins.append(win.float().cpu().numpy())
+        if ban is not None or rate_t is not None:
+            tgt, ok = nets.ban_targets(h)
+            if ban is not None:
+                bans.add(nets.ban_logp(ban.float()), tgt, ok)
+            if rate_t is not None:
+                cand = h[:, encode.PICK_POS:encode.PICK_POS + encode.N_PICKS][:, nets.BAN_CAND.to(h.device)]
+                ban_base.add(torch.log_softmax(rate_t[cand], dim=-1), tgt, ok)
         if pick is None and pop_t is None:
             continue
         avail = nets.pick_available(h, size)
@@ -86,6 +137,10 @@ def infer(model: torch.nn.Module, heroes: np.ndarray, ctx: np.ndarray, size: int
         out["pick"] = picks.summary()
     if pop_t is not None:
         out["pop"] = pops.summary()
+    if has_ban:
+        out["ban"] = bans.summary()
+    if rate_t is not None:
+        out["ban_rate"] = ban_base.summary()
     return out
 
 
@@ -204,8 +259,10 @@ def evaluate_run(run: Path, ds, split: str = "test", device: str = "cpu", speed_
     parts = ds.split(cfg["test_days"], cfg["val_days"])
     rows = parts[split]
     x = ds.encode(vocab, rows)
-    pop = popularity(ds.encode(vocab, parts["train"])["heroes"], vocab.size)
-    out = infer(model, x["heroes"], x["ctx"], vocab.size, device=device, pop=pop)
+    train_heroes = ds.encode(vocab, parts["train"])["heroes"]
+    pop = popularity(train_heroes, vocab.size)
+    out = infer(model, x["heroes"], x["ctx"], vocab.size, device=device, pop=pop,
+                ban_rate=ban_rates(train_heroes, vocab.size))
     t = ckpt.get("calibration")
     if t is None:
         if (run / "val_logits.npy").exists():
@@ -215,7 +272,9 @@ def evaluate_run(run: Path, ds, split: str = "test", device: str = "cpu", speed_
             t = ckpt.get("temperature", 1.0)
     subs = subsets(ds, rows, vocab)
     res = {"run": run.name, "split": split, "n": int(len(rows)), "calibration": t, "model": cfg["model"],
-           "params": ckpt.get("params"), "epoch": ckpt.get("epoch"), "pick": out.get("pick"), "pop": out.get("pop")}
+           "params": ckpt.get("params"), "epoch": ckpt.get("epoch"), "pick": out.get("pick"), "pop": out.get("pop"),
+           "ban": out.get("ban"), "ban_rate": out.get("ban_rate"),
+           "arch": {k: cfg.get(k) for k in ("ban_lam", "ban_wide", "ban_detach", "post_sep", "post_residual")}}
     if out["win"].ndim == 3:  # B14g：三种「谁先动」
         res.update(first_report(out["win"], x, t, subs, ds, rows, first_calc(ds, parts["train"], speed_table)))
         first, ref = res.pop("first"), res.pop("first_ref")

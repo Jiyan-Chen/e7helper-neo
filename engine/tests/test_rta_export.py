@@ -134,3 +134,65 @@ def test_old_format_bundle_still_loads(tmp_path):
     heads = m.heads(states)
     assert np.allclose(heads[:, 0], heads[:, 1]) and np.allclose(heads[:, 0], heads[:, 2])
     assert np.allclose(m.win(states, first=0.8), heads[:, 2])
+
+
+def test_runtime_without_ban_head(bundle):
+    """B14i1 之前的格式（没有后禁头）：run 照旧两个输出，Evaluation.ban 是 None，parity 没有后禁的样例。"""
+    ds, _, _, _, out, _ = bundle
+    m = rmodel.RtaModel(out)
+    assert not m.has_ban
+    st = [ds.state(3, 10), ds.state(3, 11)]
+    assert m.evaluate(st).ban is None
+    x = rmodel.encode.encode_states(st, m.vocab)
+    assert len(m.run(x["heroes"], x["ctx"])) == 2 and m.run(x["heroes"], x["ctx"], ban=True)[2] is None
+    assert m.check()["ban_cases"] == 0
+
+
+def test_ban_head_exports_and_runtime(tmp_path, monkeypatch):
+    """B14i1：带后禁头 + 后禁后单独参数的混合结构：ONNX 三个输出和 torch 一致，meta format 3，运行时给每一手被禁的概率
+    （每一方可禁 4 手上各自和为 1，保护位和没选完的局面是 0），parity 核对后禁、改了就不通过，分批也一样。"""
+    ds = synthetic_dataset(n=300)
+    cfg = fit.TrainConfig(model="hybrid", d=16, layers=1, heads=2, k=4, epochs=1, batch=64, min_picks=1, device="cpu",
+                          test_days=6, val_days=6, warmup=2, ban_lam=1.0, ban_wide=4, post_sep=True)
+    fit.train(ds, cfg, out_dir=tmp_path / "run")
+    model, vocab, ckpt = fit.load_run(tmp_path / "run")
+    rows = np.arange(len(ds))[-24:]
+    x = ds.encode(vocab, rows)
+    states = [ds.state(int(r), int(n)) for r, n in zip(rows, np.resize(np.arange(12), 24))]
+    out = tmp_path / "bundle"
+    check = export.write_bundle(model, vocab, ckpt, out, states=states, check_inputs=(x["heroes"], x["ctx"]), info={})
+    assert check["win_logit"] < 1e-4 and check["pick_logit"] < 1e-4 and check["ban_logit"] < 1e-4
+    meta = json.loads((out / rmodel.META_FILE).read_text(encoding="utf-8"))
+    assert meta["format"] == 3 and meta["ban_head"] is True
+    assert meta["arch"]["post_sep"] is True and meta["arch"]["ban_wide"] == 4 and meta["arch"]["ban_lam"] == 1.0
+    m = rmodel.RtaModel(out)
+    res = m.check()
+    assert res["ok"] and m.has_ban and res["ban_cases"] == 4
+    ev = m.evaluate(states)
+    done = ev.state >= encode.N_PICKS
+    for side in "FS":
+        assert np.allclose(ev.ban[done][:, encode.BANNABLE[side]].sum(axis=1), 1.0)
+    assert (ev.ban[~done] == 0).all()
+    protected = [k for k in range(encode.N_PICKS) if k not in encode.BANNABLE["F"] + encode.BANNABLE["S"]]
+    assert protected == [4, 5] and (ev.ban[:, protected] == 0).all()
+    # 和 torch 的后禁 logit 换算出来的一致
+    with torch.no_grad():
+        _, _, ban_t = model.predict(torch.as_tensor(x["heroes"]), torch.as_tensor(x["ctx"]), ban=True)
+    want = rmodel.ban_probs(ban_t.numpy(), np.full(len(rows), encode.N_PICKS))
+    xs = encode.encode_states([ds.state(int(r), 10) for r in rows], vocab)
+    assert np.allclose(m.evaluate([ds.state(int(r), 10) for r in rows]).ban, want, atol=1e-5)
+    assert np.array_equal(xs["heroes"][:, :encode.BAN_POS["F"]], x["heroes"][:, :encode.BAN_POS["F"]])
+    # 分批（> MAX_BATCH）和一批的结果一样
+    one = m.run(x["heroes"], x["ctx"], ban=True)
+    monkeypatch.setattr(rmodel, "MAX_BATCH", 7)
+    many = m.run(x["heroes"], x["ctx"], ban=True)
+    assert all(np.allclose(a, b, atol=1e-6) for a, b in zip(one, many)) and len(m.run(x["heroes"], x["ctx"])) == 2
+    # parity 里后禁的期望改一下 → 核对不通过
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    for f in out.iterdir():
+        (bad / f.name).write_bytes(f.read_bytes())
+    parity = json.loads((bad / rmodel.PARITY_FILE).read_text(encoding="utf-8"))
+    next(c for c in parity["cases"] if "ban" in c)["ban"][0] += 0.01
+    (bad / rmodel.PARITY_FILE).write_text(json.dumps(parity), encoding="utf-8")
+    assert not rmodel.RtaModel(bad).check()["ok"]

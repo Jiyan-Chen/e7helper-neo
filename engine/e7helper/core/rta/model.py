@@ -9,6 +9,7 @@ m.win([state, ...], first=[0.7, ...])  # B14g：按「先手方先动」的概�
 m.heads([state, ...])                  # B14g：[B, 3] 先手方先动 / 后手方先动 / 不知道 三种情况下先手方赢的概率
 m.next_picks(state, k=8)               # 下一手（轮到的一方）最可能选的英雄 [(编号, 概率)]
 m.evaluate(states)                     # 一次前向：胜率 + 下一手分布（B14c 搜索用）
+m.evaluate(states).ban                 # B14i1：选完 10 手的局面每一手被对方后禁的概率 [B, 10]（没有后禁头是 None）
 m.check()                              # 用 parity.json 核对编码和推理
 ```
 模型文件：`model.onnx`（输出每个位置的 win_logit / pick_logits）、`meta.json`（词表、校准、训练数据和测试指标）、
@@ -16,6 +17,8 @@ m.check()                              # 用 parity.json 核对编码和推理
 
 B14g 起 win_logit 是 [B, 17, 3]（三种「谁先动」，encode.FIRST_HEADS），校准每个头一组；模型不看段位（段位只用来算
 先动概率，见 `speed.FirstCalc`）。旧格式（[B, 17]，一个头）照样能读：三种情况都是那一个值。
+B14i1（format 3，`meta["ban_head"]`）多一个输出 ban_logits [B, 10]：每一手（整局第几手）被对方后禁的 logit，
+在每一方可禁的 4 手（encode.BANNABLE）上归一（`ban_probs`）。`run` 默认照旧只返回前两个输出。
 """
 
 from __future__ import annotations
@@ -124,6 +127,21 @@ def win_prob(win_logit: np.ndarray, state: np.ndarray, cal, first=None, ref=None
     return mix(win_heads(win_logit, state, cal), first, ref)
 
 
+def ban_probs(ban_logits: np.ndarray, state: np.ndarray) -> np.ndarray:
+    """ban_logits [B, 10] → 每一手被对方后禁的概率 [B, 10]（B14i1）：每一方可禁的 4 手上各自归一（和为 1），
+    保护位是 0；还没选完 10 手的局面整行是 0。"""
+    out = np.zeros(np.shape(ban_logits), dtype=np.float64)
+    done = np.asarray(state) >= encode.N_PICKS
+    for side in ("F", "S"):
+        cols = encode.BANNABLE[side]
+        z = np.asarray(ban_logits, dtype=np.float64)[:, cols]
+        z = z - z.max(axis=1, keepdims=True)
+        e = np.exp(z)
+        out[:, cols] = e / e.sum(axis=1, keepdims=True)
+    out[~done] = 0.0
+    return out
+
+
 def pick_probs(pick_logits: np.ndarray, heroes: np.ndarray, state: np.ndarray, size: int) -> np.ndarray:
     """pick_logits [B, 17, V] → 下一手的概率 [B, V]（不能选的是 0；选完了的局面整行是 0）。"""
     out = np.zeros((len(state), size))
@@ -146,6 +164,7 @@ class Evaluation:
     picks: np.ndarray  # [B, V] 下一手的概率（英雄编号见 vocab）
     state: np.ndarray  # [B] 局面编号
     heads: np.ndarray | None = None  # [B, 3] 先手方先动 / 后手方先动 / 不知道 三种情况下先手方赢的概率（B14g）
+    ban: np.ndarray | None = None  # [B, 10] 每一手被对方后禁的概率（B14i1，`ban_probs`；没有后禁头是 None）
 
 
 class RtaModel:
@@ -161,32 +180,38 @@ class RtaModel:
         # B14g：胜率头分三种「谁先动」、不看段位（旧模型两项都是 False / True）
         self.first = bool(self.meta.get("first_heads"))
         self.grades = bool(self.meta.get("grades", True))
+        self.has_ban = bool(self.meta.get("ban_head"))  # B14i1：有没有后禁头（format 3）
         opts = ort.SessionOptions()
         opts.log_severity_level = 3
         self.session = ort.InferenceSession(str(folder / MODEL_FILE), opts, providers=["CPUExecutionProvider"])
         self.load_seconds = time.perf_counter() - started
 
-    def run(self, heroes: np.ndarray, ctx: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """原始输出：win_logit [B, 17]（B14g 起 [B, 17, 3]）、pick_logits [B, 17, V]（分批跑）。"""
-        wins, picks = [], []
+    def run(self, heroes: np.ndarray, ctx: np.ndarray, ban: bool = False) -> tuple[np.ndarray, ...]:
+        """原始输出：win_logit [B, 17]（B14g 起 [B, 17, 3]）、pick_logits [B, 17, V]（分批跑）；
+        ban=True 时再加 ban_logits [B, 10]（B14i1，没有后禁头是 None）。"""
+        outs: list[list[np.ndarray]] = [[], [], []]
         for s in range(0, len(heroes), MAX_BATCH):
-            w, p = self.session.run(None, {"heroes": np.ascontiguousarray(heroes[s:s + MAX_BATCH], dtype=np.int64),
-                                           "ctx": np.ascontiguousarray(ctx[s:s + MAX_BATCH], dtype=np.int64)})
-            if len(heroes) <= MAX_BATCH:
-                return w, p  # 单批结果已连续，无需再复制整批选人输出。
-            wins.append(w)
-            picks.append(p)
-        return np.concatenate(wins), np.concatenate(picks)
+            got = self.session.run(None, {"heroes": np.ascontiguousarray(heroes[s:s + MAX_BATCH], dtype=np.int64),
+                                          "ctx": np.ascontiguousarray(ctx[s:s + MAX_BATCH], dtype=np.int64)})
+            if len(heroes) <= MAX_BATCH:  # 单批结果已连续，无需再复制整批选人输出。
+                return (got[0], got[1], got[2] if len(got) > 2 else None) if ban else (got[0], got[1])
+            for i, o in enumerate(got[:3]):
+                outs[i].append(o)
+        res = [np.concatenate(o) if o else None for o in outs]
+        return (res[0], res[1], res[2]) if ban else (res[0], res[1])
 
     def evaluate(self, states: Sequence[encode.DraftState], first=None, ref=None) -> Evaluation:
         """first：每个局面「先手方先动」的概率（[B] 或一个数）；None = 不知道（用「不知道」的头）。
         ref：同一局面按一般玩家（不知道段位、没填速度）算的先动概率，给了就按 `effective_first` 混合
         （`speed.first_pair` 一次给出两个）。"""
         x = encode.encode_states(states, self.vocab)
-        win, pick = self.run(x["heroes"], x["ctx"])
+        if getattr(self, "has_ban", False):
+            win, pick, ban = self.run(x["heroes"], x["ctx"], ban=True)
+        else:  # 没有后禁头（含测试里只实现了两个输出的 run 的假模型）
+            (win, pick), ban = self.run(x["heroes"], x["ctx"]), None
         heads = win_heads(win, x["state"], self.calibration)
         return Evaluation(win=mix(heads, first, ref), picks=pick_probs(pick, x["heroes"], x["state"], self.vocab.size),
-                          state=x["state"], heads=heads)
+                          state=x["state"], heads=heads, ban=ban_probs(ban, x["state"]) if ban is not None else None)
 
     def win(self, states: Sequence[encode.DraftState], first=None, ref=None) -> np.ndarray:
         return self.evaluate(states, first, ref).win
@@ -224,8 +249,14 @@ class RtaModel:
         # 前 8 名每名的概率都对得上，名次自然一致（只有概率差 < 容差的并列可能换位）
         pick_diff = float(max((abs(ev.picks[i, self.vocab.hero(code)] - p) for i, c in enumerate(parity["cases"])
                                for code, p in c.get("top", [])), default=0.0))
+        # B14i1：有后禁头的模型，选完的局面每一手被禁的概率也要对得上（样例里有 ban、模型却没有后禁头算不一致）
+        want_ban = [(i, c["ban"]) for i, c in enumerate(parity["cases"]) if "ban" in c]
+        ban_ok = not want_ban or ev.ban is not None
+        ban_diff = float(max((abs(ev.ban[i, j] - p) for i, b in want_ban for j, p in enumerate(b)), default=0.0)) \
+            if ev.ban is not None else 0.0
         return {"cases": len(states), "encode_ok": enc_ok, "win_diff": win_diff, "pick_diff": pick_diff,
-                "tolerance": tol, "ok": enc_ok and win_diff <= tol and pick_diff <= tol}
+                "ban_cases": len(want_ban), "ban_diff": ban_diff, "tolerance": tol,
+                "ok": enc_ok and ban_ok and win_diff <= tol and pick_diff <= tol and ban_diff <= tol}
 
 
 @lru_cache(maxsize=4)

@@ -9,6 +9,15 @@ B14g 两个开关（`build(grades=, first=)`，旧 run 的设置里没有这两�
 - first：胜率头分三种「谁先动」（encode.FIRST_HEADS：先手方先动 / 后手方先动 / 不知道），win 多一维 [.., 3]。
   先动 / 后动的差 = Transformer 两个头的差 + 2 × Δ，Δ = 每个局面一个常数 + 在场英雄各自的「先动敏感度」之和
   （`FirstTerm`，可解释的部分）；「不知道」是单独的头（不是两者的平均：有的阵容本来就几乎总是先动）。
+
+B14i1 两个开关（旧 run 没有 = 都关）：
+- ban（`BanHead`）：后禁头，在选完 10 手的位置读出「每一手被对方后禁」的 logit [B, 10]（按整局第几手），在每一方
+  可禁的 4 手（encode.BANNABLE）上 softmax。Transformer / 混合结构才有；`forward` 多一个输出，`predict(..., ban=True)`
+  返回三项。
+- post_sep：因子分解机后禁后（n = 11）单独一套强度 / 搭档 / 克制参数，其余 11 个局面共用原来那套（选完后被禁的英雄
+  还在场，和后禁后共用两两参数会互相拖累，见 HANDOFF「B14i1 为什么做」）；混合结构的宽部分跟着用。
+  post_residual：n11 = 原来那套 + 这一套（增量），原来那套照样拿到 n11 的梯度——完全分开时 n9 / n10 变差约 0.001
+  （共用参数少了 n11 这份信号，见 reviews/B14i1.md）。
 """
 
 from __future__ import annotations
@@ -104,6 +113,7 @@ class FirstTerm(nn.Module):
 class ContextLR(nn.Module):
     """B0：只看先手、开战规则（旧结构还有段位）；first 时加每个局面一个先动常数。"""
     has_pick = False
+    has_ban = False
 
     def __init__(self, n_heroes: int, n_rules: int, grades: bool = True, first: bool = False):
         super().__init__()
@@ -118,6 +128,7 @@ class ContextLR(nn.Module):
 class HeroLR(nn.Module):
     """B1：B0 + 每名英雄一个强度（先手方 +、后手方 −，后禁之后去掉被禁的）；first 时加先动敏感度。"""
     has_pick = False
+    has_ban = False
 
     def __init__(self, n_heroes: int, n_rules: int, grades: bool = True, first: bool = False):
         super().__init__()
@@ -133,13 +144,11 @@ class HeroLR(nn.Module):
         return (self.first.heads(out, heroes) if self.first is not None else out), None
 
 
-class FactorizationMachine(nn.Module):
-    """B2：B1 + 搭档（同一方两两 ⟨vᵢ, vⱼ⟩）+ 克制（双方两两 ⟨uᵢ, wⱼ⟩ − ⟨uⱼ, wᵢ⟩），对先后手反对称；first 时加先动敏感度。"""
-    has_pick = False
+class _PairParams(nn.Module):
+    """因子分解机的一套英雄参数：强度 + 搭档向量 v + 克制向量 u / w。"""
 
-    def __init__(self, n_heroes: int, n_rules: int, k: int = 16, grades: bool = True, first: bool = False):
+    def __init__(self, n_heroes: int, k: int):
         super().__init__()
-        self.bias = ContextBias(n_rules, grades)
         self.strength = nn.Embedding(n_heroes, 1, padding_idx=encode.PAD)
         self.v = nn.Embedding(n_heroes, k, padding_idx=encode.PAD)
         self.u = nn.Embedding(n_heroes, k, padding_idx=encode.PAD)
@@ -149,6 +158,24 @@ class FactorizationMachine(nn.Module):
             nn.init.normal_(emb.weight, std=0.01)
             with torch.no_grad():
                 emb.weight[encode.PAD].zero_()
+
+
+class FactorizationMachine(nn.Module):
+    """B2：B1 + 搭档（同一方两两 ⟨vᵢ, vⱼ⟩）+ 克制（双方两两 ⟨uᵢ, wⱼ⟩ − ⟨uⱼ, wᵢ⟩），对先后手反对称；first 时加先动敏感度。
+    post_sep（B14i1）：后禁后（n = 11）用另一套强度 / 搭档 / 克制参数（`post_params`），其余局面用原来那套；
+    post_residual 时 n11 = 原来那套 + `post_params`（增量，初始接近 0）。"""
+    has_pick = False
+    has_ban = False
+
+    def __init__(self, n_heroes: int, n_rules: int, k: int = 16, grades: bool = True, first: bool = False,
+                 post_sep: bool = False, post_residual: bool = False):
+        super().__init__()
+        self.bias = ContextBias(n_rules, grades)
+        main = _PairParams(n_heroes, k)
+        # 参数名沿用 B14b 起的 strength / v / u / w（旧 run 的 state_dict 照样能读）
+        self.strength, self.v, self.u, self.w = main.strength, main.v, main.u, main.w
+        self.post_params = _PairParams(n_heroes, k) if post_sep else None
+        self.post_residual = post_residual
         coef = _coef_matrix()
         self.register_buffer("coef", coef)
         self.register_buffer("member_f", (coef[:, :encode.BAN_POS["F"]] > 0).float())  # [12, 15] 先手方的选秀位置
@@ -156,6 +183,7 @@ class FactorizationMachine(nn.Module):
         post = torch.zeros(encode.N_STATES, 1)
         post[encode.POSTBAN] = 1.0
         self.register_buffer("post", post, persistent=False)  # [12, 1]，只有后禁之后那一行是 1
+        self.register_buffer("post_col", post[:, 0] > 0, persistent=False)  # [12] 布尔，post_sep 选列用
         self.first = FirstTerm(n_heroes) if first else None
 
     def _members(self, heroes):
@@ -174,16 +202,72 @@ class FactorizationMachine(nn.Module):
         sq = (m * (e * e).sum(-1).unsqueeze(1)).sum(-1)  # Σ mᵢ‖eᵢ‖²（m 只有 0 / 1）
         return 0.5 * ((s * s).sum(-1) - sq)
 
-    def predict(self, heroes, ctx):
-        s = self.strength(heroes).squeeze(-1)
-        out = self.bias(ctx) + s @ self.coef.T
-        mf, ms = self._members(heroes)
+    def _score(self, heroes, mf, ms, strength, v_emb, u_emb, w_emb):
+        """一套参数下 12 个局面的强度 + 搭档 + 克制 [B, 12]（不含偏置）。"""
+        out = strength(heroes).squeeze(-1) @ self.coef.T
         picks = heroes[:, :encode.BAN_POS["F"]]
-        v, u, w = self.v(picks), self.u(picks), self.w(picks)
+        v, u, w = v_emb(picks), u_emb(picks), w_emb(picks)
         out = out + self._pairs(mf, v) - self._pairs(ms, v)
         uf, us, wf, ws = mf @ u, ms @ u, mf @ w, ms @ w
-        out = out + (uf * ws).sum(-1) - (us * wf).sum(-1)
+        return out + (uf * ws).sum(-1) - (us * wf).sum(-1)
+
+    def predict(self, heroes, ctx):
+        mf, ms = self._members(heroes)
+        score = self._score(heroes, mf, ms, self.strength, self.v, self.u, self.w)
+        if self.post_params is not None:  # 后禁后那一列换成另一套参数算的（12 列都算一遍再选，导出 ONNX 简单）
+            p = self.post_params
+            extra = self._score(heroes, mf, ms, p.strength, p.v, p.u, p.w)
+            score = torch.where(self.post_col, score + extra if self.post_residual else extra, score)
+        out = self.bias(ctx) + score
         return (self.first.heads(out, heroes) if self.first is not None else out), None
+
+
+BAN_CAND = torch.tensor([encode.BANNABLE["F"], encode.BANNABLE["S"]])  # [2, 4]：先手方 / 后手方可禁的 4 手（整局第几手）
+
+
+def _side_masks() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """→ 每一手属于哪一方 [10]（0 = 先手方、1 = 后手方）、对面 [10, 10]、同队其余 [10, 10] 的 0 / 1 矩阵。"""
+    side = torch.tensor([0 if s == "F" else 1 for s in rules.PICK_ORDER])
+    same = (side[:, None] == side[None, :]).float()
+    return side, 1.0 - same, same - torch.eye(encode.N_PICKS)
+
+
+class BanHead(nn.Module):
+    """后禁头（B14i1）：选完 10 手那个位置的向量 h → 每一手「被对方后禁」的 logit [B, 10]（按整局第几手）。
+
+    logitⱼ = ⟨W_方 h, Eⱼ⟩ + bⱼ + sⱼ：W 两方各一个（先手方的英雄被禁 / 后手方的英雄被禁），E 是 Transformer 的英雄嵌入
+    （共享），b 每名英雄一个偏置（整体后禁率那一部分），s 每一手一个偏置（后选的更容易被禁）。
+    wide > 0 时再加宽部分：这名英雄和对面 5 名 ⟨aⱼ, cₒ⟩、和同队其余 4 名 ⟨dⱼ, eₜ⟩ 的低秩成对项
+    （11-13 的原型：「英雄 + 第几手 + 对面 + 同队」单独就有 59–60% 命中）。
+    只读位置 14（因果注意力，看得到 10 手、看不到 15 / 16 的被禁英雄），宽部分也只用选秀的 10 手，不漏标签。"""
+
+    def __init__(self, d: int, n_heroes: int, wide: int = 0):
+        super().__init__()
+        self.d = d
+        self.proj = nn.Linear(d, 2 * d)
+        self.bias = nn.Embedding(n_heroes, 1, padding_idx=encode.PAD)
+        nn.init.zeros_(self.bias.weight)
+        self.slot = nn.Parameter(torch.zeros(encode.N_PICKS))
+        side, opp, own = _side_masks()
+        self.register_buffer("side", side, persistent=False)
+        self.register_buffer("opp", opp, persistent=False)
+        self.register_buffer("own", own, persistent=False)
+        self.wide = wide
+        if wide:
+            self.a, self.c, self.dd, self.e = (nn.Embedding(n_heroes, wide, padding_idx=encode.PAD) for _ in range(4))
+            for emb in (self.a, self.c, self.dd, self.e):
+                nn.init.normal_(emb.weight, std=0.01)
+                with torch.no_grad():
+                    emb.weight[encode.PAD].zero_()
+
+    def forward(self, h: torch.Tensor, picks: torch.Tensor, hero_weight: torch.Tensor) -> torch.Tensor:
+        """h [B, d]（位置 14 的输出）、picks [B, 10]（选秀的 10 手）、hero_weight [V, d]（英雄嵌入）→ [B, 10]。"""
+        q = self.proj(h).reshape(-1, 2, self.d)[:, self.side]  # [B, 10, d]：每一手用它那一方的投影
+        z = (q * F.embedding(picks, hero_weight)).sum(-1) + self.bias(picks).squeeze(-1) + self.slot
+        if self.wide:
+            z = z + ((self.a(picks) @ self.c(picks).transpose(1, 2)) * self.opp).sum(-1)
+            z = z + ((self.dd(picks) @ self.e(picks).transpose(1, 2)) * self.own).sum(-1)
+        return z
 
 
 class Attention(nn.Module):
@@ -220,11 +304,15 @@ class Block(nn.Module):
 
 class DraftTransformer(nn.Module):
     """胜率头 + 选人头。CTX 位置加上开战规则嵌入（旧结构还有段位）；0–4 互相可见、之后因果；选人头和英雄嵌入共享权重。
-    first 时胜率头输出三种「谁先动」（Linear(d → 3)），选人头不变（选秀时还不知道谁先动）。"""
+    first 时胜率头输出三种「谁先动」（Linear(d → 3)），选人头不变（选秀时还不知道谁先动）。
+    ban 时（B14i1）多一个后禁头（`BanHead`，ban_wide = 宽部分的维度，0 = 不要），forward 多返回 ban_logits [B, 10]。
+    ban_detach：后禁头只拿位置 14 的向量和英雄嵌入的值、不往回传梯度——后禁损失不改 Transformer（位置 14 同时是 n = 10
+    胜率的读出位置，共用时 n10 会变差约 0.001，见 reviews/B14i1.md），后禁头靠自己的投影、偏置和宽部分学。"""
     has_pick = True
 
     def __init__(self, n_heroes: int, n_rules: int, d: int = 64, layers: int = 2, heads: int = 4, ffn_mult: int = 4,
-                 dropout: float = 0.1, grades: bool = True, first: bool = False):
+                 dropout: float = 0.1, grades: bool = True, first: bool = False, ban: bool = False, ban_wide: int = 0,
+                 ban_detach: bool = False):
         super().__init__()
         self.grades, self.first_heads = grades, first
         self.hero = nn.Embedding(n_heroes, d)
@@ -247,6 +335,11 @@ class DraftTransformer(nn.Module):
         is_ctx[0] = 1.0
         self.register_buffer("is_ctx", is_ctx)
         self.apply(self._init)
+        # 后禁头放在 apply(_init) 之后建：它自己的初始化（偏置 0、宽部分 std 0.01）不被统一的 std 0.02 盖掉，
+        # 也不改变不带后禁头的模型的随机数顺序（和以前的 run 同种子可比）
+        self.has_ban = ban
+        self.ban = BanHead(d, n_heroes, ban_wide) if ban else None
+        self.ban_detach = ban_detach
 
     @staticmethod
     def _init(m):
@@ -256,8 +349,9 @@ class DraftTransformer(nn.Module):
         elif isinstance(m, nn.Embedding):
             nn.init.normal_(m.weight, std=0.02)
 
-    def forward(self, heroes: torch.Tensor, ctx: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """→ win_logit [B, 17]（first 时 [B, 17, 3]）、pick_logits [B, 17, V]（每个位置都输出，调用方按 STATE_POS 取）。"""
+    def forward(self, heroes: torch.Tensor, ctx: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """→ win_logit [B, 17]（first 时 [B, 17, 3]）、pick_logits [B, 17, V]（每个位置都输出，调用方按 STATE_POS 取）；
+        有后禁头时再加 ban_logits [B, 10]。"""
         c = self.rule(ctx[:, 2])  # [B, d]
         if self.grades:
             c = c + self.grade_f(ctx[:, 0]) + self.grade_s(ctx[:, 1])
@@ -270,11 +364,19 @@ class DraftTransformer(nn.Module):
         if not self.first_heads:
             win = win.squeeze(-1)
         pick = self.pick_proj(h) @ self.hero.weight.T + self.pick_bias
-        return win, pick
+        if self.ban is None:
+            return win, pick
+        n10 = encode.PICK_POS - 1 + encode.N_PICKS  # 选完 10 手的读出位置（STATE_POS[10]）
+        hb, hw = h[:, n10], self.hero.weight
+        if self.ban_detach:
+            hb, hw = hb.detach(), hw.detach()
+        return win, pick, self.ban(hb, heroes[:, encode.PICK_POS:encode.PICK_POS + encode.N_PICKS], hw)
 
-    def predict(self, heroes, ctx):
-        win, pick = self(heroes, ctx)
-        return win[:, STATE_POS.to(win.device)], pick[:, PICK_STATE_POS.to(pick.device)]
+    def predict(self, heroes, ctx, ban: bool = False):
+        """→ (win [B, 12(, 3)], pick [B, 10, V])；ban=True 时再加 ban_logits [B, 10]（没有后禁头是 None）。"""
+        out = self(heroes, ctx)
+        win, pick = out[0][:, STATE_POS.to(out[0].device)], out[1][:, PICK_STATE_POS.to(out[1].device)]
+        return (win, pick, out[2] if len(out) > 2 else None) if ban else (win, pick)
 
 
 class HybridTransformer(DraftTransformer):
@@ -284,19 +386,21 @@ class HybridTransformer(DraftTransformer):
     输出格式不变（每个位置的 win_logit / pick_logits），因子分解机的 12 个局面加到各自的读出位置上。
     """
 
-    def __init__(self, n_heroes: int, n_rules: int, k: int = 16, grades: bool = True, first: bool = False, **kw):
+    def __init__(self, n_heroes: int, n_rules: int, k: int = 16, grades: bool = True, first: bool = False,
+                 post_sep: bool = False, post_residual: bool = False, **kw):
         super().__init__(n_heroes, n_rules, grades=grades, first=first, **kw)
-        self.fm = FactorizationMachine(n_heroes, n_rules, k, grades=grades, first=first)
+        self.fm = FactorizationMachine(n_heroes, n_rules, k, grades=grades, first=first, post_sep=post_sep,
+                                       post_residual=post_residual)
         place = torch.zeros(encode.N_STATES, encode.SEQ_LEN)
         place[torch.arange(encode.N_STATES), STATE_POS] = 1.0
         self.register_buffer("place", place, persistent=False)  # [12, 17]：局面 → 读出位置
 
-    def forward(self, heroes: torch.Tensor, ctx: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        win, pick = super().forward(heroes, ctx)
+    def forward(self, heroes: torch.Tensor, ctx: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        out = super().forward(heroes, ctx)
         wide, _ = self.fm.predict(heroes, ctx)
         if self.first_heads:  # wide [B, 12, 3] → 各自的读出位置 [B, 17, 3]
-            return win + torch.matmul(self.place.T, wide), pick
-        return win + wide @ self.place, pick
+            return (out[0] + torch.matmul(self.place.T, wide), *out[1:])
+        return (out[0] + wide @ self.place, *out[1:])
 
 
 MODELS = {"lr0": ContextLR, "lr": HeroLR, "fm": FactorizationMachine, "transformer": DraftTransformer,
@@ -304,18 +408,25 @@ MODELS = {"lr0": ContextLR, "lr": HeroLR, "fm": FactorizationMachine, "transform
 ONNX_MODELS = ("transformer", "hybrid")  # 能导出随包的（输出每个位置的胜率和选人）
 
 
-def build(kind: str, n_heroes: int, n_rules: int, grades: bool = False, first: bool = True, **kw) -> nn.Module:
-    """grades / first 的默认是 B14g 的新结构（不看段位、三种「谁先动」）；读旧 run 时按它的设置传。"""
+def build(kind: str, n_heroes: int, n_rules: int, grades: bool = False, first: bool = True, ban: bool = False,
+          ban_wide: int = 0, ban_detach: bool = False, post_sep: bool = False, post_residual: bool = False,
+          **kw) -> nn.Module:
+    """grades / first 的默认是 B14g 的新结构（不看段位、三种「谁先动」）；读旧 run 时按它的设置传。
+    B14i1：ban / ban_wide 只对 transformer / hybrid 有用，post_sep 只对 fm / hybrid 有用，其余模型忽略。"""
     if kind not in MODELS:
         raise ValueError(f"不认识的模型 {kind}（{'/'.join(MODELS)}）")
     flags = {"grades": grades, "first": first}
     if kind in ONNX_MODELS:
         args = {k: kw[k] for k in ("d", "layers", "heads", "dropout") if k in kw}
-        if kind == "hybrid" and "k" in kw:
-            args["k"] = kw["k"]
-        return MODELS[kind](n_heroes, n_rules, **args, **flags)
+        if kind == "hybrid":
+            args["post_sep"] = post_sep
+            args["post_residual"] = post_residual
+            if "k" in kw:
+                args["k"] = kw["k"]
+        return MODELS[kind](n_heroes, n_rules, **args, **flags, ban=ban, ban_wide=ban_wide, ban_detach=ban_detach)
     if kind == "fm":
-        return FactorizationMachine(n_heroes, n_rules, **({"k": kw["k"]} if "k" in kw else {}), **flags)
+        return FactorizationMachine(n_heroes, n_rules, **({"k": kw["k"]} if "k" in kw else {}), **flags,
+                                    post_sep=post_sep, post_residual=post_residual)
     return MODELS[kind](n_heroes, n_rules, **flags)
 
 
@@ -372,3 +483,47 @@ def losses(model: nn.Module, heroes, ctx, y, size: int, head: torch.Tensor | Non
     tgt, w = pick_targets(heroes)
     pick_ce = -(logp.gather(2, tgt) * w).sum(-1).mean()
     return win_loss, pick_ce, win, pick
+
+
+# —— 后禁头（B14i1）——
+
+def ban_targets(heroes: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """heroes [B, 17] → 被禁的是这一方可禁 4 手里的第几个 [B, 2]（先手方 / 后手方）和这个标签能不能用 [B, 2]。
+    要在把英雄换成 UNK 之前算（训练时的随机 UNK 会让 15 / 16 和选秀那一手对不上）。被禁的没填（PAD）、
+    不在可禁的 4 手里、或 4 手里不止一个对得上（都是 UNK）的不算。"""
+    picks = heroes[:, encode.PICK_POS:encode.PICK_POS + encode.N_PICKS]
+    cand = picks[:, BAN_CAND.to(heroes.device)]  # [B, 2, 4]
+    banned = heroes[:, [encode.BAN_POS["F"], encode.BAN_POS["S"]]]  # [B, 2]
+    hit = (cand == banned[..., None]) & (banned[..., None] != encode.PAD)
+    ok = hit.sum(-1) == 1
+    return hit.to(torch.int64).argmax(-1), ok
+
+
+def ban_logp(ban_logits: torch.Tensor) -> torch.Tensor:
+    """ban_logits [B, 10] → 每一方可禁 4 手的对数概率 [B, 2, 4]。"""
+    return torch.log_softmax(ban_logits[:, BAN_CAND.to(ban_logits.device)], dim=-1)
+
+
+def ban_loss(ban_logits: torch.Tensor, tgt: torch.Tensor, ok: torch.Tensor) -> torch.Tensor:
+    """后禁交叉熵：能用的标签（两方都算）平均。"""
+    nll = -ban_logp(ban_logits).gather(-1, tgt[..., None]).squeeze(-1)  # [B, 2]
+    w = ok.to(nll.dtype)
+    return (nll * w).sum() / w.sum().clamp_min(1.0)
+
+
+def train_losses(model: nn.Module, heroes, ctx, y, size: int, head: torch.Tensor | None = None,
+                 ban: tuple[torch.Tensor, torch.Tensor] | None = None) -> dict[str, torch.Tensor | None]:
+    """训练一步的各项损失：win（`win_loss_of`）、pick（选人交叉熵，没有选人头时 None）、ban（后禁交叉熵，
+    没有后禁头或没给标签时 None）。ban 是 `ban_targets` 的结果（在换 UNK 之前算的）。"""
+    if getattr(model, "has_ban", False):
+        win, pick, ban_logits = model.predict(heroes, ctx, ban=True)
+    else:
+        (win, pick), ban_logits = model.predict(heroes, ctx), None
+    out: dict[str, torch.Tensor | None] = {"win": win_loss_of(win, y, head), "pick": None, "ban": None}
+    if pick is not None:
+        pick = pick.masked_fill(~pick_available(heroes, size), NEG)
+        tgt, w = pick_targets(heroes)
+        out["pick"] = -(torch.log_softmax(pick, dim=-1).gather(2, tgt) * w).sum(-1).mean()
+    if ban_logits is not None and ban is not None:
+        out["ban"] = ban_loss(ban_logits, *ban)
+    return out

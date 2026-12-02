@@ -247,6 +247,10 @@ m.evaluate(states)                                 # 一批局面一次前向：
 - 训练（开发机）：`python -m uv sync --group train`（CPU 版 torch，测试和导出用）；GPU 训练环境 `engine/.venv-rocm`（`tools/setup_rocm_venv.ps1`：AMD 官方 Windows ROCm 版 torch 2.9，只有 Python 3.12，装在 `engine/.python`），本机 RX 7700 XT 比 CPU 快约 16 倍。网格 `tools/rta_grid.ps1`。
 - CLI（开发用）：`rta dataset [--until] [--servers global] [--exclude 编号或名字,...]`、`rta train -m lr0|lr|fm|transformer|hybrid [--d --layers --lambda] [--rule-unknown 0.1] [--with-grades] [--no-first] [--full --calibration-from <run>]`、`rta watch`（曲线页 `http://127.0.0.1:47900/`）、`rta eval <run>...`（B14g1：三头模型另给混合 / 不知道 / 知道谁先动时的指标、先动 / 后动差的分布，子集加「段位同档 / 差 1 档 / 差 ≥ 2 档」；每场每个局面的先动概率另存 `eval-test-first.npy`）、`rta export <run> [--metrics-from]`、`rta model [--check] [--dir]`、`rta predict --first ... --second ... [--grades] [--first-prob] [--dir]`（中文名试算；三头模型给三种情况和按先动概率混合的值）、`rta sim [--side F|S] [--opponent ai|manual]`（终端里模拟 BP：一层估算的推荐 + 后禁矩阵；候选按选人头先验筛，见 B14b 审核记录「冷门英雄外推」）。run 目录 `F:\e7helper-data\rta\runs\<名字>\`。
 - 冻结：`e7engine.spec` 的 `collect_submodules` 跳过 `e7helper.core.rta.train`，`excludes` 加 torch / onnx / onnxscript；冒烟测试跑 `rta model --check` 并检查产物里没有 torch。
+- **后禁头 + 后禁后增量参数**（B14i1，`TrainConfig.ban_lam / ban_wide / ban_detach / post_sep / post_residual`，旧 run 全关）：
+  - 后禁头 `nets.BanHead`：在选完 10 手的位置（token 14）读出每一手「被对方后禁」的 logit，ONNX 第三个输出 `ban_logits` [B, 10]（按整局第几手），运行时在每一方可禁的 4 手（`encode.BANNABLE`，保护位除外）上归一（`model.ban_probs`、`Evaluation.ban`、`RtaModel.has_ban`、`run(..., ban=True)`）。logitⱼ = ⟨W_方 h₁₄, Eⱼ⟩ + 英雄偏置 + 第几手偏置 + 宽部分（这名英雄 × 对面 5 名 / 同队 4 名的低秩成对项，k = `ban_wide`）。`ban_detach`：只拿 h₁₄ 和英雄嵌入的值、不往回传梯度——token 14 同时是 n10 胜率的读出位置，共用时 n10 变差 0.001–0.002（B14i1 实测）。损失多一项 `ban_lam` × 后禁交叉熵，标签在随机换 UNK 之前取（`nets.ban_targets`）。
+  - 因子分解机 `post_sep`：后禁后（n11）另有一套强度 / 搭档 / 克制参数；`post_residual` 时 n11 = 共用那套 + 这一套（增量），共用参数照样拿到 n11 的梯度。选完后被禁的英雄还在场，和后禁后共用两两参数会互相拖累（HANDOFF「B14i1 为什么做」）。
+  - `meta.json` `format: 3`、`ban_head: true`，`arch` 带上面几项；parity 里选完的局面另存每一手被禁的概率。旧格式（1 / 2）照样能读，`ban` 是 None，`run` 默认照旧两个输出。`rta eval` 多一张「对方会禁谁」表（对照训练集里每名英雄的整体后禁率，`evaluate.ban_rates`）；`tools/rta_holdout.py` 另给 n10 的配对差。
 
 ### 选秀推荐（B14c）
 ```python

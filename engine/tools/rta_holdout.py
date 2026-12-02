@@ -129,15 +129,17 @@ def main() -> None:
             if m.sum() < 50:
                 continue
             res[sub] = {str(n): metrics.win_metrics(p[m, n], y[m]) for n in STATES}
-        # n11 配对差（对基准），只算两者都有的对局
+        # n11 / n10 配对差（对基准），只算两者都有的对局（n10 是 B14i1 加的：看选完、后禁前有没有变差）
         both = ~np.isnan(p[:, encode.POSTBAN]) & ~np.isnan(base[:, encode.POSTBAN])
-        delta = ll_rows(p[:, encode.POSTBAN], y) - ll_rows(base[:, encode.POSTBAN], y)
-        for label, key in (("全部", "vs_base_n11"), ("不含茉萝和优芬妮", "vs_base_n11_without_new")):
-            d = delta[both & subs[label]]
-            if len(d):
-                rng = np.random.default_rng(0)
-                boots = [d[rng.integers(len(d), size=len(d))].mean() for _ in range(args.boot)]
-                res[key] = {"n": len(d), "diff": float(d.mean()), "ci": np.quantile(boots, [0.025, 0.975]).tolist()}
+        for n, tag in ((encode.POSTBAN, "n11"), (encode.N_PICKS, "n10")):
+            delta = ll_rows(p[:, n], y) - ll_rows(base[:, n], y)
+            for label, suffix in (("全部", ""), ("不含茉萝和优芬妮", "_without_new")):
+                d = delta[both & subs[label]]
+                if len(d):
+                    rng = np.random.default_rng(0)
+                    boots = [d[rng.integers(len(d), size=len(d))].mean() for _ in range(args.boot)]
+                    res[f"vs_base_{tag}{suffix}"] = {"n": len(d), "diff": float(d.mean()),
+                                                     "ci": np.quantile(boots, [0.025, 0.975]).tolist()}
         out["models"][name] = res
         print(f"\n{name}")
         for sub in subs:
@@ -146,8 +148,9 @@ def main() -> None:
                                                  for n in STATES))
         if "vs_base_n11" not in res:
             continue
-        v = res["vs_base_n11"]
-        print(f"  n11 对基准 {v['diff']:+.4f}（95% {v['ci'][0]:+.4f} ~ {v['ci'][1]:+.4f}，{v['n']} 场）")
+        for tag in ("n11", "n10"):
+            v = res[f"vs_base_{tag}"]
+            print(f"  {tag} 对基准 {v['diff']:+.4f}（95% {v['ci'][0]:+.4f} ~ {v['ci'][1]:+.4f}，{v['n']} 场）")
     if args.json:
         args.json.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
 

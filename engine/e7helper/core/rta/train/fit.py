@@ -54,6 +54,13 @@ class TrainConfig:
     # 旧 run 的设置里没有这两项，读的时候按旧结构（grades=True、first=False），见 load_run
     grades: bool = False
     first: bool = True
+    # B14i1：后禁头（ban_lam > 0 才有，损失 = 胜率 + lam × 选人 + ban_lam × 后禁；ban_wide = 宽部分的维度，0 = 只有深的）、
+    # 因子分解机后禁后单独一套参数（fm / hybrid）。旧 run 的设置里没有这三项 = 都没有，见 load_run
+    ban_lam: float = 0.0
+    ban_wide: int = 16
+    ban_detach: bool = False  # 后禁头不往回传梯度（不改 Transformer 的表示，见 nets.DraftTransformer）
+    post_sep: bool = False
+    post_residual: bool = False  # post_sep 时 n11 = 原来那套 + 增量（见 nets.FactorizationMachine）
     min_picks: int = 30
     test_days: int = 7
     val_days: int = 7
@@ -76,6 +83,10 @@ class TrainConfig:
             base = f"fm-k{self.k}"
         else:
             base = self.model
+        if self.ban_lam > 0 and self.model in nets.ONNX_MODELS:
+            base += f"-ban{self.ban_lam:g}" + ("" if self.ban_wide else "-deep") + ("-detach" if self.ban_detach else "")
+        if self.post_sep and self.model in ("fm", "hybrid"):
+            base += "-postres" if self.post_residual else "-post"
         return base + ("-full" if self.full else "")
 
 
@@ -159,6 +170,8 @@ def _val(model, data: dict, size: int, device: str, champ: np.ndarray, lam: floa
         pk = out["pick"]
         res["pick"] = {k: pk[k] for k in ("ce", "top1", "top5", "top8")}
         res["total"] = win_loss + lam * pk["ce"]
+    if "ban" in out:  # B14i1：后禁头（早停 / 选轮照旧只看胜率损失）
+        res["ban"] = {k: out["ban"][k] for k in ("ce", "top1", "n")}
     # 早停只看胜率损失（门槛看的是胜率）：选人那部分后期会过拟合，总损失会让胜率还在变好时就停下
     res["loss"] = win_loss
     res["_win_logits"] = win
@@ -192,7 +205,9 @@ def train(ds: Dataset, cfg: TrainConfig, *, out_dir: Path | None = None, stop: t
     train_sub = {k: v[sub_rows] for k, v in train_np.items()} if cfg.train_eval and val_np is not None else None
     champ = ds.champion_plus()[parts["val"]] if val_np is not None else None
     size = vocab.size
-    model = nets.build(cfg.model, size, vocab.n_rules, grades=cfg.grades, first=cfg.first, d=cfg.d, layers=cfg.layers,
+    model = nets.build(cfg.model, size, vocab.n_rules, grades=cfg.grades, first=cfg.first, ban=cfg.ban_lam > 0,
+                       ban_wide=cfg.ban_wide, ban_detach=cfg.ban_detach, post_sep=cfg.post_sep,
+                       post_residual=cfg.post_residual, d=cfg.d, layers=cfg.layers,
                        heads=cfg.heads, dropout=cfg.dropout, k=cfg.k).to(device)
     params = sum(p.numel() for p in model.parameters())
     config = {**asdict(cfg), "device": device, "run": str(run), "params": params, "vocab_size": size,
@@ -225,13 +240,14 @@ def train(ds: Dataset, cfg: TrainConfig, *, out_dir: Path | None = None, stop: t
         for epoch in range(1, cfg.epochs + 1):
             model.train()
             perm = torch.randperm(n_train, generator=gen).to(device)
-            sums = {"loss": 0.0, "win": 0.0, "pick": 0.0, "n": 0}
+            sums = {"loss": 0.0, "win": 0.0, "pick": 0.0, "ban": 0.0, "n": 0}
             t_log, done_log = time.time(), 0
             for b in range(steps_per_epoch):
                 if stop is not None and stop.is_set():
                     raise KeyboardInterrupt
                 idx = perm[b * cfg.batch:(b + 1) * cfg.batch]
                 h, c, yy, hd = heroes[idx], ctx[idx], y[idx], head[idx]
+                bt = nets.ban_targets(h) if model.has_ban else None  # 在换 UNK 之前算标签
                 if cfg.unk_rate > 0:
                     swap = (torch.rand(h.shape, device=device) < cfg.unk_rate) & (h >= encode.FIRST_HERO)
                     h = torch.where(swap, torch.full_like(h, encode.UNK), h)
@@ -241,8 +257,11 @@ def train(ds: Dataset, cfg: TrainConfig, *, out_dir: Path | None = None, stop: t
                     c[:, 2] = torch.where(hide, torch.full_like(c[:, 2], encode.RULE_UNKNOWN), c[:, 2])
                 for group in opt.param_groups:
                     group["lr"] = _lr_at(step, total, cfg)
-                win_loss, pick_ce, _, _ = nets.losses(model, h, c, yy, size, hd if cfg.first else None)
+                parts_ = nets.train_losses(model, h, c, yy, size, hd if cfg.first else None, bt)
+                win_loss, pick_ce, ban_ce = parts_["win"], parts_["pick"], parts_["ban"]
                 loss = win_loss + cfg.lam * pick_ce if pick_ce is not None else win_loss
+                if ban_ce is not None:
+                    loss = loss + cfg.ban_lam * ban_ce
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -252,6 +271,7 @@ def train(ds: Dataset, cfg: TrainConfig, *, out_dir: Path | None = None, stop: t
                 sums["loss"] += loss.detach()
                 sums["win"] += win_loss.detach()
                 sums["pick"] += pick_ce.detach() if pick_ce is not None else 0.0
+                sums["ban"] += ban_ce.detach() if ban_ce is not None else 0.0
                 sums["n"] += 1
                 done_log += len(idx)
                 if step % cfg.log_every == 0 or b == steps_per_epoch - 1:
@@ -264,13 +284,14 @@ def train(ds: Dataset, cfg: TrainConfig, *, out_dir: Path | None = None, stop: t
                     rec = {"epoch": epoch, "step": step, "frac": round(epoch - 1 + (b + 1) / steps_per_epoch, 4),
                            "loss": sums["loss"] / sums["n"], "win": sums["win"] / sums["n"],
                            "pick": sums["pick"] / sums["n"] if model.has_pick else None,
+                           "ban": sums["ban"] / sums["n"] if model.has_ban else None,
                            "lr": opt.param_groups[0]["lr"], "speed": round(speed), "eta": round(eta)}
                     log.write("step", **rec)
                     log.status(status=status, epoch=epoch, epochs=cfg.epochs, step=step, total_steps=total, eta=round(eta),
                                device=device, best_epoch=best["epoch"], bad_epochs=bad_epochs)
                     if on_step:
                         on_step(rec)
-                    sums = {"loss": 0.0, "win": 0.0, "pick": 0.0, "n": 0}
+                    sums = {"loss": 0.0, "win": 0.0, "pick": 0.0, "ban": 0.0, "n": 0}
                 if cfg.max_steps and step >= cfg.max_steps:
                     break
             # —— 每轮结束 ——
@@ -337,7 +358,15 @@ def load_run(run: Path, device: str = "cpu") -> tuple[torch.nn.Module, encode.Vo
     # B14g 之前的 run 设置里没有 grades / first：旧结构（看段位、一个胜率头）
     cfg.setdefault("grades", True)
     cfg.setdefault("first", False)
+    # B14i1 之前的 run：没有后禁头、因子分解机不分后禁后
+    cfg.setdefault("ban_lam", 0.0)
+    cfg.setdefault("ban_wide", 0)
+    cfg.setdefault("ban_detach", False)
+    cfg.setdefault("post_sep", False)
+    cfg.setdefault("post_residual", False)
     model = nets.build(cfg["model"], ckpt["n_heroes"], ckpt["n_rules"], grades=cfg["grades"], first=cfg["first"],
+                       ban=cfg["ban_lam"] > 0, ban_wide=cfg["ban_wide"], ban_detach=cfg["ban_detach"],
+                       post_sep=cfg["post_sep"], post_residual=cfg["post_residual"],
                        d=cfg["d"], layers=cfg["layers"], heads=cfg["heads"], dropout=cfg["dropout"], k=cfg["k"])
     model.load_state_dict(ckpt["state_dict"])
     model.to(device).eval()

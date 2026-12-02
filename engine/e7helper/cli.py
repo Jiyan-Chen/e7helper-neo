@@ -910,6 +910,11 @@ def rta_train(
     rule_unknown: Annotated[float, typer.Option("--rule-unknown", help="训练时把开战规则换成「不知道」的概率（B14h）")] = 0.1,
     with_grades: Annotated[bool, typer.Option("--with-grades", help="CTX 加上双方段位（B14g 前的旧结构，只做对比；段位是赛后的，会漏结果）")] = False,
     no_first: Annotated[bool, typer.Option("--no-first", help="只要一个胜率头（不分谁先动，B14g 前的旧结构，只做对比）")] = False,
+    ban_lam: Annotated[float, typer.Option("--ban-lambda", help="后禁头的损失权重（B14i1，transformer / hybrid）；0 = 不要后禁头")] = 0.0,
+    ban_wide: Annotated[int, typer.Option("--ban-wide", help="后禁头宽部分（和对面 / 同队的低秩成对项）的维度，0 = 只用 Transformer 的读出")] = 16,
+    ban_detach: Annotated[bool, typer.Option("--ban-detach", help="后禁头不往回传梯度（不改 Transformer 的表示，B14i1）")] = False,
+    post_sep: Annotated[bool, typer.Option("--post-sep", help="因子分解机后禁后单独一套参数（B14i1，fm / hybrid）")] = False,
+    post_residual: Annotated[bool, typer.Option("--post-residual", help="和 --post-sep 一起用：后禁后 = 原来那套 + 增量（原来那套照样训练 n11）")] = False,
     device: Annotated[str, typer.Option("--device", help="auto / cuda / cpu")] = "auto",
     full: Annotated[bool, typer.Option("--full", help="全量重训：不留验证 / 测试，跑满 --epochs（校准用 --calibration-from）")] = False,
     calibration_from: Annotated[Optional[str], typer.Option("--calibration-from", help="全量重训时用这个 run（切分训练的）在验证集上拟合的校准参数")] = None,
@@ -936,7 +941,9 @@ def rta_train(
             raise typer.Exit(1)
     cfg = fit.TrainConfig(name=name or "", model=model, d=d, layers=layers, lam=lam, k=k, epochs=epochs,
                           patience=patience, weight_decay=weight_decay, schedule=schedule, batch=batch, lr=lr,
-                          rule_unknown_rate=rule_unknown, grades=with_grades, first=not no_first, device=device,
+                          rule_unknown_rate=rule_unknown, grades=with_grades, first=not no_first,
+                          ban_lam=ban_lam, ban_wide=ban_wide, ban_detach=ban_detach, post_sep=post_sep,
+                          post_residual=post_residual, device=device,
                           full=full, calibration=calibration,
                           max_steps=max_steps, dataset=str(path))
     run = fit.runs_dir() / cfg.run_name()
@@ -947,6 +954,7 @@ def rta_train(
 
         def on_step(rec: dict) -> None:
             pick = f" / 选人 {rec['pick']:.3f}" if rec.get("pick") is not None else ""
+            pick += f" / 后禁 {rec['ban']:.3f}" if rec.get("ban") is not None else ""
             progress.update(task, total=cfg.epochs, completed=rec["frac"],
                             info=f"第 {rec['epoch']} 轮 · loss {rec['loss']:.4f}（胜率 {rec['win']:.4f}{pick}）· "
                                  f"{rec['speed'] / 1e4:.1f} 万场/秒")
@@ -962,6 +970,8 @@ def rta_train(
                 ptxt += f" · 训练集 {v['train_win_loss']:.4f} / 验证 {v['win_loss']:.4f}"
             if "n11_first" in v:  # B14g：知道谁先动的对局上，实际先动方的头 vs 「不知道」的头
                 ptxt += f" · 知道先动 n11 {v['n11_first']['log_loss']:.4f}（不用 {v['n11_first_u']['log_loss']:.4f}）"
+            if "ban" in v:  # B14i1：后禁头
+                ptxt += f" · 后禁 {v['ban']['ce']:.4f} / 第一名 {v['ban']['top1']:.3f}"
             progress.console.print(
                 f"第 {v['epoch']} 轮验证：loss {v['loss']:.4f} · n11 log loss {v['n11']['log_loss']:.4f} "
                 f"AUC {v['n11']['auc']:.4f} ECE {v['n11']['ece']:.4f}（≥优胜者 AUC {v['n11_champ']['auc']:.4f}）{ptxt} {mark}")
@@ -1035,6 +1045,18 @@ def rta_eval(
                        " / ".join(f"{g[k]:.1%}" for k in ("ge10", "ge20", "ge30")),
                        f"{fp['log_loss']:.4f} / {fp['accuracy']:.1%}" if fp else "—")
         console.print(t2)
+    bans = [r for r in results if r.get("ban")]
+    if bans or results[0].get("ban_rate"):  # B14i1：后禁头 vs 每名英雄的整体后禁率（同一批对局，每场先手方 / 后手方各一个样本）
+        t3 = Table("run", "后禁设置", "样本", "log loss（瞎猜 1.386）", "第一名命中", "实际被禁的平均给了", title="对方会禁谁")
+        base = results[0].get("ban_rate")
+        if base:
+            t3.add_row("整体后禁率（训练集）", "—", str(base["n"]), f"{base['ce']:.4f}", f"{base['top1']:.1%}", f"{base['p_true']:.3f}")
+        for r in bans:
+            b, a = r["ban"], r.get("arch") or {}
+            t3.add_row(r["run"], f"λ {a.get('ban_lam')} · 宽 {a.get('ban_wide')}" + (" · 不回传" if a.get("ban_detach") else ""),
+                       str(b["n"]), f"{b['ce']:.4f}",
+                       f"{b['top1']:.1%}", f"{b['p_true']:.3f}")
+        console.print(t3)
 
 
 @rta_app.command("export")
@@ -1086,7 +1108,8 @@ def rta_export(
     sizes = {p.name: p.stat().st_size for p in out.iterdir() if p.is_file()}
     console.print(f"导出到 {out}：{', '.join(f'{k} {v / 1e6:.2f} MB' for k, v in sizes.items())}")
     console.print(f"onnxruntime vs torch（{check['n']} 场 × 17 个位置）：胜率 logit 最大差 {check['win_logit']:.2e}，"
-                  f"选人 logit 最大差 {check['pick_logit']:.2e}，胜率概率最大差 {check['win_prob']:.2e}")
+                  f"选人 logit 最大差 {check['pick_logit']:.2e}，胜率概率最大差 {check['win_prob']:.2e}"
+                  + (f"，后禁 logit 最大差 {check['ban_logit']:.2e}" if "ban_logit" in check else ""))
 
 
 def _export_metrics(ev: dict) -> dict:
@@ -1142,7 +1165,10 @@ def rta_model(
     console.print(f"模型 {folder}：{meta['kind']} d={arch.get('d')} L={arch.get('layers')} · {meta.get('params')} 参数 · "
                   f"词表 {m.vocab.size} · 校准 n11 {_cal(m.calibration)} · 导出于 {meta.get('built')} · 加载 {m.load_seconds * 1000:.0f} ms")
     console.print("胜率头：" + ("先手方先动 / 后手方先动 / 不知道（B14g，按先动概率混合）" if m.first else "一个（不分谁先动）")
-                  + " · 段位" + ("进模型（旧结构）" if m.grades else "不进模型（只用来算先动概率）"))
+                  + " · 段位" + ("进模型（旧结构）" if m.grades else "不进模型（只用来算先动概率）")
+                  + " · 后禁头" + ("有（B14i1）" if m.has_ban else "没有")
+                  + ((" · 因子分解机后禁后" + ("加一套增量" if arch.get("post_residual") else "单独参数"))
+                     if arch.get("post_sep") else ""))
     ds = meta.get("dataset") or {}
     console.print(f"训练数据：{ds.get('season')} {ds.get('first_day')} ~ {ds.get('last_day')}，{meta.get('trained_on')}")
     tm = meta.get("test_metrics")
@@ -1156,7 +1182,9 @@ def rta_model(
     res = m.check()
     color = "green" if res["ok"] else "red"
     console.print(f"[{color}]parity {'通过' if res['ok'] else '不通过'}[/]：{res['cases']} 个局面，编码一致 {res['encode_ok']}，"
-                  f"胜率最大差 {res['win_diff']:.2e}，下一手最大差 {res['pick_diff']:.2e}（容差 {res['tolerance']:g}）")
+                  f"胜率最大差 {res['win_diff']:.2e}，下一手最大差 {res['pick_diff']:.2e}"
+                  + (f"，后禁最大差 {res['ban_diff']:.2e}（{res['ban_cases']} 个选完的局面）" if res["ban_cases"] else "")
+                  + f"（容差 {res['tolerance']:g}）")
     rng = np.random.default_rng(0)
     heroes = rng.integers(2, m.vocab.size, (256, 17))
     ctx = np.zeros((256, 3), dtype=np.int64)

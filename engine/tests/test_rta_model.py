@@ -1,5 +1,6 @@
 """B14b：随包的 RTA 模型（assets/data/rta/）能加载、和 parity 样例一致、推理够快（不需要 torch）。"""
 
+import math
 import time
 
 import numpy as np
@@ -69,3 +70,22 @@ def test_effective_first_and_mix():
     # 不给 ref = 直接用 first；不给 first = 「不知道」的头
     assert np.allclose(rmodel.mix(heads, 0.25), 0.25 * heads[:, 0] + 0.75 * heads[:, 1])
     assert np.allclose(rmodel.mix(heads, None), heads[:, 2])
+
+
+def test_ban_probs():
+    """B14i1：后禁 logit → 每一方可禁 4 手上各自归一，保护位 0，没选完的局面整行 0。"""
+    z = np.zeros((3, encode.N_PICKS))
+    z[0, encode.BANNABLE["F"][2]] = math.log(5.0)  # 先手方第 4 手的分高一档
+    z[1, 4] = 100.0  # 保护位的 logit 再大也不算
+    p = rmodel.ban_probs(z, np.array([encode.N_PICKS, encode.POSTBAN, 9]))
+    assert p[0, encode.BANNABLE["F"]].tolist() == pytest.approx([0.125, 0.125, 0.625, 0.125])
+    assert p[0, encode.BANNABLE["S"]].tolist() == pytest.approx([0.25] * 4)
+    assert p[1, 4] == 0 and p[1].sum() == pytest.approx(2.0)
+    assert (p[2] == 0).all()
+
+
+def test_bundled_model_ban_field():
+    """随包模型有没有后禁头都能用：Evaluation.ban 跟着 has_ban 走。"""
+    m = rmodel.load()
+    ev = m.evaluate([encode.DraftState(grades=("legend", "legend"))])
+    assert (ev.ban is not None) == m.has_ban
