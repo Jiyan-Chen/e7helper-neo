@@ -632,8 +632,29 @@ def snapshot_units(ds, rows: np.ndarray, *, pooled: bool = False):
             yield units
 
 
-def snapshot_samples(ds, eval_limit: int = 3000):
-    """正式赛季按快照日期顺序拟合 / 验收。两名缺官方直方图的英雄只用指定来源。"""
+@dataclass(frozen=True)
+class InferSource:
+    """一名缺官方直方图的英雄，从快照的哪些对局反推速度（B14j3 起是参数，`rta speed --infer`）。"""
+    code: str
+    since: date | None = None  # 只用这一天（UTC，含）起的，例如配装稳定以后的；None = 全部
+    pooled: bool = False  # True = 从别的赛季补采的对局（`ds.extra`，段位重置过，合并成一份）；False = 正式赛季的，按段位
+
+    @classmethod
+    def parse(cls, word: str, code_of=str) -> InferSource:
+        """「英雄[@起始日][:pooled]」；code_of 把名字换成编号。"""
+        head, sep, flag = (p.strip() for p in word.replace("：", ":").partition(":"))
+        name, at, day = (p.strip() for p in head.partition("@"))
+        if not name or (sep and flag != "pooled") or (at and not day):
+            raise ValueError(f"写成 英雄[@起始日][:pooled]，例如 c2187@2026-11-07、c7016:pooled：{word}")
+        try:
+            since = date.fromisoformat(day) if day else None
+        except ValueError:
+            raise ValueError(f"日期要写成 2026-11-07 这样：{word}") from None
+        return cls(code_of(name), since, bool(sep))
+
+
+def snapshot_samples(ds, sources: Iterable[InferSource] = (), eval_limit: int = 3000):
+    """快照 → (正式赛季有行动条的对局，按日期顺序，拟合 / 验收用；{英雄: 反推用的对局})。sources 是要反推的英雄。"""
     from . import encode
 
     picks = ds.tokens[:, encode.PICK_POS:encode.PICK_POS + encode.N_PICKS]
@@ -643,19 +664,19 @@ def snapshot_samples(ds, eval_limit: int = 3000):
     official = np.flatnonzero(known & (ds.extra == 0))
     matches = list(snapshot_units(ds, official))
     targets = {}
-    if len(official) and ds.meta.get("season") == "pvp_rta_ss21":
-        # 茉萝的配装在 11-07 后稳定；留出最后验收样本所在的日期。
-        # 即使最后一天不足 eval_limit，拟合也不会跨进验收日。
-        last_test = min(len(official) - int(len(official) * 0.8), eval_limit)
-        before_test = ds.day[official[-last_test]]
-        recent = (ds.extra == 0) & (ds.day >= date(2026, 11, 7).toordinal()) & (ds.day < before_test)
-        sources = [("c2187", recent, False)]
-        if ds.meta.get("extra") == {"pvp_rta_ss21f": ["c7016"]}:
-            sources.append(("c7016", ds.extra != 0, True))
-        for code, source, pooled in sources:
-            if code in ds.codes:
-                present = (picks == ds.codes.index(code)).any(axis=1)
-                targets[code] = snapshot_units(ds, np.flatnonzero(known & source & present), pooled=pooled)
+    # 正式赛季的反推留出最后验收样本所在的日期：即使最后一天不足 eval_limit，拟合也不会跨进验收日
+    last_test = min(len(official) - int(len(official) * 0.8), eval_limit)
+    before_test = ds.day[official[-last_test]] if last_test else 0
+    for s in sources:
+        if s.code not in ds.codes:
+            raise ValueError(f"快照里没有 {s.code}，反推不了速度")
+        if s.code in targets:
+            raise ValueError(f"{s.code} 的反推来源给了不止一次")
+        use = ds.extra != 0 if s.pooled else (ds.extra == 0) & (ds.day < before_test)
+        if s.since:
+            use = use & (ds.day >= s.since.toordinal())
+        present = (picks == ds.codes.index(s.code)).any(axis=1)
+        targets[s.code] = snapshot_units(ds, np.flatnonzero(known & use & present), pooled=s.pooled)
     return matches, targets
 
 

@@ -802,8 +802,7 @@ def rta_dataset(
         raise typer.Exit(2)
 
     def code_of(name: str) -> str:
-        # 刚出的英雄随包英雄数据里可能还没有，编号直接收
-        return name if re.fullmatch(r"c\d+", name) else _rta_codes(hero_db(), name)[0]
+        return _rta_code(hero_db(), name)
 
     # 「英雄@日期」= 只去掉这一天之前含她的（B14j1）
     excluded: list[str] = []
@@ -998,17 +997,22 @@ def rta_eval(
     device: Annotated[str, typer.Option("--device", help="cpu / cuda")] = "cpu",
     speed_table: Annotated[Optional[Path], typer.Option("--speed-table", exists=True, dir_okay=False,
                           help="比较用的冻结速度表，默认随包的")] = None,
+    new: Annotated[str, typer.Option("--new", help="新英雄（编号 / 中文名，逗号分隔）：另分含 / 不含她们的子集")] = "",
     as_json: Annotated[bool, typer.Option("--json", help="输出 JSON")] = False,
     dataset: DatasetOpt = None,
 ) -> None:
     """在快照的测试集上评估、对比多个 run（B14b）：胜率按局面 / 子集、选人对比热度基线。结果另存 run/eval-<split>.json。"""
+    from e7helper.core.data import heroes as hero_db
     from e7helper.core.rta import speed
     from e7helper.core.rta.dataset import Dataset
 
+    names = [n.strip() for n in new.replace("，", ",").split(",") if n.strip()]
+    new_heroes = {n: _rta_code(hero_db(), n) for n in names}
     ev = _train_mod("evaluate")
     ds = Dataset.load(_latest_dataset(dataset))
     reference = speed.load(speed_table) if speed_table else None
-    results = [ev.evaluate_run(_run_dir(r), ds, split, device, speed_table=reference) for r in runs]
+    results = [ev.evaluate_run(_run_dir(r), ds, split, device, speed_table=reference, new=new_heroes)
+               for r in runs]
     if as_json:
         console.print_json(data=results)
         return
@@ -1283,6 +1287,13 @@ def _rta_codes(db, text: str | None) -> list[str]:
             raise typer.Exit(2)
         out.append(h.code)
     return out
+
+
+def _rta_code(db, name: str) -> str:
+    """一名英雄的编号；编号直接收（刚出的英雄随包英雄数据里可能还没有）。"""
+    import re
+
+    return name if re.fullmatch(r"c\d+", name) else _rta_codes(db, name)[0]
 
 
 def _rta_name(db, code: str | None) -> str:
@@ -1560,7 +1571,8 @@ def rta_speed(
     servers: Annotated[str, typer.Option("--servers", help="用哪些服的开局行动条拟合（逗号分隔；能力值快照用第一个服的）；B14h 起只用海外")] = "global",
     out: Annotated[Optional[Path], typer.Option("--out", help="输出路径，默认随包 assets/data/rta/speed.json")] = None,
     db: Annotated[Optional[Path], typer.Option("--db", help="采集库 sqlite 路径")] = None,
-    dataset: Annotated[Optional[Path], typer.Option("--dataset", "-d", help="用指定快照的开局行动条，按来源反推缺少直方图的新英雄")] = None,
+    dataset: Annotated[Optional[Path], typer.Option("--dataset", "-d", help="用指定快照的开局行动条拟合")] = None,
+    infer: Annotated[Optional[list[str]], typer.Option("--infer", help="没有官方直方图的新英雄，从快照的开局行动条反推（可多次 / 逗号分隔）：英雄[@起始日][:pooled]；不带 pooled = 正式赛季的对局、按段位，pooled = 补采（--extra）的对局、段位合并。例如 c2187@2026-11-07,c7016:pooled")] = None,
     no_clean: Annotated[bool, typer.Option("--no-clean", help="不去掉官方直方图里「没算装备」的低档尖峰（B14h）")] = False,
     as_json: Annotated[bool, typer.Option("--json", help="输出拟合报告 JSON")] = False,
 ) -> None:
@@ -1576,6 +1588,16 @@ def rta_speed(
     if not hists:
         _fail(f"采集库里没有 {server_list[0]} {season} 的能力值快照：先 e7helper rta herostats -s {server_list[0]}")
         raise typer.Exit(1)
+    hdb = hero_db()
+    words = [w.strip() for text in infer or [] for w in text.replace("，", ",").split(",") if w.strip()]
+    try:
+        sources = [speed.InferSource.parse(w, lambda n: _rta_code(hdb, n)) for w in words]
+    except ValueError as e:
+        _fail(f"--infer {e}")
+        raise typer.Exit(2) from None
+    if sources and not dataset:
+        _fail("--infer 要和 --dataset 一起用")
+        raise typer.Exit(2)
     targets = {}
     if dataset:
         from e7helper.core.rta.dataset import Dataset
@@ -1584,15 +1606,31 @@ def rta_speed(
         if ds.meta.get("season") != season or set(ds.meta.get("servers", [])) != set(server_list):
             _fail("快照的赛季或服务器与 --season / --servers 不符")
             raise typer.Exit(2)
-        matches, targets = speed.snapshot_samples(ds)
+        try:
+            matches, targets = speed.snapshot_samples(ds, sources)
+        except ValueError as e:
+            _fail(str(e))
+            raise typer.Exit(2) from None
     else:
         matches = herostats.energy_matches(season, servers=server_list, db_path=db)
     console.print(f"能力值快照 {len(hists)} 名英雄 · 有开局行动条的对局 {len(matches)} 场")
-    hdb = hero_db()
     base = None if no_clean else {c: h.stats["spd"] for c in hists if (h := hdb.get(c)) and h.stats.get("spd")}
     res = speed.build(hists, matches, season=season, base_speeds=base, missing_hists=targets)
     if dataset:
-        res["data"]["source"] = dataset.name
+        from e7helper.core.rta import encode
+
+        failed = [c for c in targets if c not in res["data"].get("implied", {})]
+        if failed:
+            _fail("反推不出速度（已有官方直方图，或能用的对局太少），没有写速度表："
+                  + "、".join(_rta_name(hdb, c) for c in failed))
+            raise typer.Exit(1)
+        res["data"].update(source=dataset.name, infer=words)
+        # 没有官方直方图、也没给 --infer 的会退回全英雄平均：选得多的列出来，别悄悄过去
+        bare = {c: n for c, n in encode.pick_counts(ds.tokens, ds.codes).items()
+                if n >= 1000 and c not in res["data"]["heroes"]}
+        if bare:
+            _warn("这些英雄没有速度分布，按全英雄平均算（要反推就加 --infer）："
+                  + "、".join(f"{_rta_name(hdb, c)} 被选 {n}" for c, n in sorted(bare.items(), key=lambda kv: -kv[1])))
     if base is not None:
         top = sorted((r for r in res["removed"] if r["grade"] == "legend"), key=lambda r: -r["share"])[:8]
         console.print(f"去掉「没算装备」的低档尖峰：{len(res['removed'])} 份直方图（英雄 × 段位）；传说段最多的："

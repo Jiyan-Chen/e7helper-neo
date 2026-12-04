@@ -132,8 +132,15 @@ def _table():
 def test_default_pool_takes_the_most_picked_heroes():
     pool = rpool.default({"a": 10, "b": 30, "c": 20, "d": 30}, ["a", "b", "c"], n=2)
     assert pool.default and pool.codes == ["b", "c"]  # d 不在模型里
-    assert rpool.default({"a": 10, "b": 30}, ["a", "b", "c7016"], n=2).codes == ["c7016", "b"]
     assert rpool.default({"a": 5, "b": 5}, n=5).codes == ["a", "b"]  # 一样多按编号
+
+
+def test_pool_default_ranks_supplement_heroes_by_popularity(client):
+    """B14j3：默认英雄池按 `Priors.popularity()` 排，补采英雄用折成整季的量，不用点名收录。"""
+    adv = search.load()
+    adv.priors.picks["c06"] = 0
+    adv.priors.meta["supplement"] = {"c06": {"equiv_picks": 10**6}}
+    assert client.get("/api/rta/pool").json()["heroes"][0]["code"] == "c06"
 
 
 def test_pool_default_reset_and_empty(client):

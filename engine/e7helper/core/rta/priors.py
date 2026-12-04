@@ -74,19 +74,23 @@ def supplement(ds, official_matches: int) -> dict[str, dict]:
     """按英雄补采的对局（`ds.extra`，B14j1 的 `--extra`）→ 每名补采英雄在补采赛季里的选取 / 预禁。
 
     补采的对局都含这几名英雄，不能直接数（会把她们和同场的英雄都数多）；分母用快照记下的补采赛季一共多少场
-    （`meta["extra_seen"]`）。`equiv_picks` = 选取率 × 正式赛季场数，和正式赛季的被选次数可比，界面排序用；
+    （`meta["extra_seen"]`），从快照里第一次选到她的那天算起（B14j3：中途才上线、或用 `--exclude 英雄@日期`
+    去掉头几天的，前面那些天不能进分母）。`equiv_picks` = 选取率 × 正式赛季场数，和正式赛季的被选次数可比，界面排序用；
     `preban_rate` = 一方预禁她的比例，口径同 `/rta/priors` 的 `preban`。没有补采时返回 {}。"""
     rows = ds.extra != 0
     if not rows.any():
         return {}
-    seen = {s: sum(days.values()) for s, days in (ds.meta.get("extra_seen") or {}).items()}
+    seen = ds.meta.get("extra_seen") or {}
     totals: Counter = Counter()
     seasons: dict[str, list[str]] = {}
+    tok, day = ds.tokens[rows], ds.day[rows]
     for season, codes in (ds.meta.get("extra") or {}).items():
         for c in codes:
-            totals[c] += seen.get(season, 0)
+            has = ((tok[:, encode.PICK_POS:encode.PICK_POS + encode.N_PICKS] == ds.codes.index(c)).any(axis=1)
+                   if c in ds.codes else np.zeros(len(tok), dtype=bool))
+            since = ds.day_str(day[has].min()) if has.any() else ""
+            totals[c] += sum(n for d, n in seen.get(season, {}).items() if d >= since)
             seasons.setdefault(c, []).append(season)
-    tok = ds.tokens[rows]
     picked = encode.pick_counts(tok, ds.codes)
     prebans = tok[:, [p for pair in encode.PREBAN_POS.values() for p in pair]]
     out = {}

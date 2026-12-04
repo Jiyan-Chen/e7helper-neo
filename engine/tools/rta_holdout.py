@@ -1,6 +1,7 @@
 """新旧 RTA 模型在留出日或连续测试段上的直接比较（B14g 写成脚本；B14h 时只在会话里跑过）。
 
-只评估正式赛季的行。可以是两个全量模型都没见过的留出日，也可以是新切分模型与旧随包模型都没见过的日期段。
+只评估正式赛季的行（快照的「正式赛季」：赛季末才出的新英雄，B14j3 另建一份 `--season pvp_rta_ss21f` 的快照，
+把自由赛季的最后一天留出来看她们）。可以是两个全量模型都没见过的留出日，也可以是新切分模型与旧随包模型都没见过的日期段。
 每个模型目录读随包格式（model.onnx + meta.json），按局面 0 / 5 / 10 / 11 给 log loss / AUC，分子集（全部、双方 ≥ 优胜者、
 段位同档 / 差 1 档 / 差 ≥ 2 档），n11 对第一个模型做配对自助法（1000 次）的 95% 区间。
 
@@ -29,13 +30,14 @@ from e7helper.core.rta.dataset import Dataset
 STATES = (0, 5, 10, 11)
 
 
-def subsets(ds: Dataset, rows: np.ndarray) -> dict[str, np.ndarray]:
+def subsets(ds: Dataset, rows: np.ndarray, new: list[str]) -> dict[str, np.ndarray]:
     gap = np.abs(ds.grades[rows, 0].astype(int) - ds.grades[rows, 1].astype(int))
     known = (ds.grades[rows] > 0).all(axis=1)
-    new_ids = [ds.codes.index(c) for c in ("c2187", "c7016") if c in ds.codes]
+    new_ids = [ds.codes.index(c) for c in new if c in ds.codes]
     has_new = np.isin(ds.tokens[rows], new_ids).any(axis=1)
-    return {"全部": np.ones(len(rows), dtype=bool), "不含茉萝和优芬妮": ~has_new, "≥优胜者": ds.champion_plus()[rows],
-            "段位同档": known & (gap == 0), "段位差1档": known & (gap == 1), "段位差≥2档": known & (gap >= 2)}
+    per_hero = {f"含{c}": (ds.tokens[rows] == ds.codes.index(c)).any(axis=1) for c in new if c in ds.codes}
+    return {"全部": np.ones(len(rows), dtype=bool), **({"不含新英雄": ~has_new} if new else {}), **per_hero,
+            "≥优胜者": ds.champion_plus()[rows], "段位同档": known & (gap == 0), "段位差1档": known & (gap == 1), "段位差≥2档": known & (gap >= 2)}
 
 
 def ll_rows(p: np.ndarray, y: np.ndarray) -> np.ndarray:
@@ -52,6 +54,7 @@ def main() -> None:
     ap.add_argument("--speed-table", type=Path, help="两个模型共同使用的速度表，默认随包的")
     ap.add_argument("--model", type=Path, action="append", required=True, help="模型目录（可以给几个，第一个是基准）")
     ap.add_argument("--train", type=Path, help="训练快照（占位用每一手的被选次数）；不给用留出快照里这一天以前的")
+    ap.add_argument("--new", default="", help="新英雄编号（逗号分隔），另分「不含新英雄」子集，例如 c2187,c7016")
     ap.add_argument("--boot", type=int, default=1000)
     ap.add_argument("--json", type=Path)
     args = ap.parse_args()
@@ -67,7 +70,7 @@ def main() -> None:
         raise SystemExit(f"{args.holdout.name} 里没有 {period} 的正式赛季对局")
     y = ds.first_wins[rows].astype(np.float64)
     head = encode.first_heads(ds.first_mover[rows])
-    subs = subsets(ds, rows)
+    subs = subsets(ds, rows, [c.strip() for c in args.new.split(",") if c.strip()])
     print(f"{args.holdout.name} · {period}：{len(rows)} 场，知道谁先动 {int((head < 2).sum())} 场；"
           + "，".join(f"{k} {int(v.sum())}" for k, v in subs.items()))
 
@@ -133,7 +136,10 @@ def main() -> None:
         both = ~np.isnan(p[:, encode.POSTBAN]) & ~np.isnan(base[:, encode.POSTBAN])
         for n, tag in ((encode.POSTBAN, "n11"), (encode.N_PICKS, "n10")):
             delta = ll_rows(p[:, n], y) - ll_rows(base[:, n], y)
-            for label, suffix in (("全部", ""), ("不含茉萝和优芬妮", "_without_new")):
+            pairs = [("全部", ""), ("不含新英雄", "_without_new")] + [(k, "_" + k) for k in subs if k.startswith("含")]
+            for label, suffix in pairs:
+                if label not in subs:
+                    continue
                 d = delta[both & subs[label]]
                 if len(d):
                     rng = np.random.default_rng(0)
@@ -148,8 +154,8 @@ def main() -> None:
                                                  for n in STATES))
         if "vs_base_n11" not in res:
             continue
-        for tag in ("n11", "n10"):
-            v = res[f"vs_base_{tag}"]
+        for key in (k for k in res if k.startswith("vs_base_")):
+            v, tag = res[key], key.removeprefix("vs_base_")
             print(f"  {tag} 对基准 {v['diff']:+.4f}（95% {v['ci'][0]:+.4f} ~ {v['ci'][1]:+.4f}，{v['n']} 场）")
     if args.json:
         args.json.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")

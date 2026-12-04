@@ -293,6 +293,16 @@ def test_evaluate_run_first_report(ds, tmp_path):
     json.loads((tmp_path / "run" / "eval-test.json").read_text(encoding="utf-8"))  # 能存成 JSON（没有数组）
 
 
+def test_subsets_new_heroes(ds):
+    """B14j3：新英雄的子集是参数；不给就没有，快照里没有的英雄 = 没有一场含她。"""
+    vocab, rows = ds.vocab(np.arange(len(ds)), min_picks=1), np.arange(len(ds))
+    assert not any("含" in k for k in evaluate.subsets(ds, rows, vocab))
+    out = evaluate.subsets(ds, rows, vocab, {"甲": "c1", "乙": "c2", "没有": "c999"})
+    has = {c: (ds.tokens == ds.codes.index(c)).any(axis=1) for c in ("c1", "c2")}
+    assert (out["含甲"] == has["c1"]).all() and (out["不含乙"] == ~has["c2"]).all()
+    assert not out["含没有"].any() and (out["不含新英雄"] == ~(has["c1"] | has["c2"])).all()
+
+
 # —— B14i1：后禁头、因子分解机后禁后单独参数 ——
 
 def test_bannable_slots():

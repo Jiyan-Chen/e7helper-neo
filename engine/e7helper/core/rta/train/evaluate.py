@@ -223,15 +223,19 @@ def gap_stats(heads: np.ndarray, states: tuple[int, ...] = (encode.N_PICKS, enco
     return out
 
 
-def subsets(ds, rows: np.ndarray, vocab: encode.Vocab) -> dict[str, np.ndarray]:
-    """评估的子集：全部、双方 ≥ 优胜者、分服、分开战规则。"""
+def subsets(ds, rows: np.ndarray, vocab: encode.Vocab, new: dict[str, str] | None = None) -> dict[str, np.ndarray]:
+    """评估的子集：全部、双方 ≥ 优胜者、分服、分开战规则；new（{名字: 编号}，新英雄）= 含 / 不含每一名、都不含。"""
     from ..dataset import SERVERS
 
     out = {"all": np.ones(len(rows), dtype=bool), "champion+": ds.champion_plus()[rows]}
-    if "c2187" in ds.codes:
-        moro = (ds.tokens[rows] == ds.codes.index("c2187")).any(axis=1)
-        out["含茉萝"] = moro
-        out["不含茉萝"] = ~moro
+    has_new = np.zeros(len(rows), dtype=bool)
+    for name, code in (new or {}).items():
+        has = ((ds.tokens[rows] == ds.codes.index(code)).any(axis=1) if code in ds.codes
+               else np.zeros(len(rows), dtype=bool))
+        out[f"含{name}"], out[f"不含{name}"] = has, ~has
+        has_new |= has
+    if new:
+        out["不含新英雄"] = ~has_new
     for i, s in enumerate(SERVERS):
         out[s] = ds.server[rows] == i
     # B14g：战绩站的段位是赛后的，看段位的旧模型在段位不同的对局上占便宜（相差两档的段位高的一方全胜），分开看才公平
@@ -249,7 +253,8 @@ def subsets(ds, rows: np.ndarray, vocab: encode.Vocab) -> dict[str, np.ndarray]:
     return out
 
 
-def evaluate_run(run: Path, ds, split: str = "test", device: str = "cpu", speed_table=None) -> dict:
+def evaluate_run(run: Path, ds, split: str = "test", device: str = "cpu", speed_table=None,
+                 new: dict[str, str] | None = None) -> dict:
     """在快照的一份数据上评估一个 run（用 run 自己的词表和温度），结果写进 run/eval-<split>.json。
     B14g 的三头模型：speed_table（默认随包的速度表）用来算每场每个局面的先动概率，`win` 是混合后的读数。"""
     from .fit import load_run
@@ -270,7 +275,7 @@ def evaluate_run(run: Path, ds, split: str = "test", device: str = "cpu", speed_
             t = fit_calibration(np.load(run / "val_logits.npy"), ds.encode(vocab, parts["val"])["y"])
         else:
             t = ckpt.get("temperature", 1.0)
-    subs = subsets(ds, rows, vocab)
+    subs = subsets(ds, rows, vocab, new)
     res = {"run": run.name, "split": split, "n": int(len(rows)), "calibration": t, "model": cfg["model"],
            "params": ckpt.get("params"), "epoch": ckpt.get("epoch"), "pick": out.get("pick"), "pop": out.get("pop"),
            "ban": out.get("ban"), "ban_rate": out.get("ban_rate"),

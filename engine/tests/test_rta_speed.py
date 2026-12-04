@@ -83,11 +83,35 @@ def test_snapshot_speed_sources_exclude_validation_day_and_reset_ranks():
     ds.codes[picks[active[1]]] = "c7016"
     ds.energy[-1, active[2]] = -1  # 缺一名在场英雄的行动条
 
-    official, targets = speed.snapshot_samples(ds, eval_limit=1)
+    sources = [speed.InferSource.parse(w) for w in ("c2187@2026-11-07", "c7016:pooled")]
+    official, targets = speed.snapshot_samples(ds, sources, eval_limit=1)
     moro, yufine = list(targets["c2187"]), list(targets["c7016"])
     assert len(official) == 4 and all(len(units) == 8 for units in official)
     assert len(moro) == 2 and all(u.grade == "champion" for units in moro for u in units)
     assert len(yufine) == 1 and all(u.grade is None for u in yufine[0])
+    # 来源是参数：不给就不反推；补的英雄多于一名、赛季换了都照样；起始日对补采的对局也生效
+    assert speed.snapshot_samples(ds, eval_limit=1)[1] == {}
+    ds.meta.update(season="pvp_rta_ss22", extra={"pvp_rta_ss22f": ["c5002", "c7016"]})
+    again = speed.snapshot_samples(ds, sources, eval_limit=1)[1]
+    assert {c: len(list(m)) for c, m in again.items()} == {"c2187": 2, "c7016": 1}
+    late = speed.snapshot_samples(ds, [speed.InferSource("c7016", date(2026, 11, 15), pooled=True)], eval_limit=1)[1]
+    assert list(late["c7016"]) == []
+    with pytest.raises(ValueError, match="c5002"):
+        speed.snapshot_samples(ds, [speed.InferSource("c5002", pooled=True)])
+    with pytest.raises(ValueError, match="不止一次"):
+        speed.snapshot_samples(ds, [speed.InferSource("c7016", pooled=True), speed.InferSource("c7016")])
+
+
+def test_infer_source_parse():
+    from datetime import date
+
+    parse = speed.InferSource.parse
+    assert parse("c2187") == speed.InferSource("c2187")
+    assert parse("c2187@2026-11-07") == speed.InferSource("c2187", date(2026, 11, 7))
+    assert parse("茉萝 @ 2026-11-07 ： pooled", {"茉萝": "c2187"}.get) == speed.InferSource("c2187", date(2026, 11, 7), True)
+    for bad in ("", "@2026-11-07", "c2187@", "c2187@11-07", "c2187:", "c2187:merged"):
+        with pytest.raises(ValueError):
+            parse(bad)
 
 
 def test_implied_histogram_pooled_and_ranked():

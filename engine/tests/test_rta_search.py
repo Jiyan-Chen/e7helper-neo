@@ -1,6 +1,7 @@
 """B14c：选秀推荐搜索。逻辑用 rta_fakes.FakeModel（胜率 = σ(双方强度差)，能手算）测；最后几个用随包模型测速度和输出。"""
 
 import time
+from datetime import date
 
 import numpy as np
 import pytest
@@ -518,6 +519,10 @@ def test_priors_supplement_scales_extra_heroes():
     assert set(data["supplement"]) == {code} and sup["seasons"] == ["ss_f"] and sup["matches"] == 20
     assert sup["picks"] == n > 0 and sup["prebans"] == k
     assert sup["equiv_picks"] == round(n / 20 * 50) and sup["preban_rate"] == pytest.approx(k / 40, abs=1e-5)
+    # B14j3：分母从第一次选到她的那天算起（中途上线 / --exclude 去掉头几天的，前面的天不算）
+    dup.day[len(ds.tokens):] = date(2026, 11, 15).toordinal()
+    late = rpriors.build(dup)["supplement"][code]
+    assert late["matches"] == 12 and late["equiv_picks"] == round(n / 12 * 50)
     p = rpriors.Priors.from_dict(data)
     assert p.popularity(code) == max(p.pick_count(code), sup["equiv_picks"]) and p.popularity("nobody") == 0
     assert base["supplement"] == {} and rpriors.Priors.from_dict({"picks": {}}).supplement == {}  # 没补采 / 旧文件
