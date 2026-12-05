@@ -1,5 +1,6 @@
 """定时调度（离线）：时钟可注入，手动调用 tick()，任务用不点游戏的假模块。"""
 
+import threading
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -60,9 +61,24 @@ def _spec(**kw) -> ScheduleSpec:
 
 
 def _settle(engine, sched, sid):
-    """等这条计划的任务跑完、回调处理完。"""
+    """等这条计划的任务跑完、调度状态更新完（不保证 save() 已落盘、finished 事件已发布）。
+
+    _on_done 在锁里先清 running_task、再改 failures / next_run；这里必须拿同一把锁读，
+    否则会读到回调的中间状态。锁释放后，状态就是回调处理完的样子。
+    save() 和 finished 事件在锁外才执行，要断言事件或落盘内容时用 _wait_finished 再等一下。
+    """
     engine.wait_task(5)
-    wait_for(lambda: sched.schedules[sid].state.running_task is None)
+
+    def done() -> bool:
+        with sched._lock:
+            return sched.schedules[sid].state.running_task is None
+
+    wait_for(done)
+
+
+def _wait_finished(events, sid, count):
+    """等这条计划的 finished 事件达到 count 个（_on_done 在锁外才 save 并发布它）。"""
+    wait_for(lambda: _actions(events, sid).count("finished") >= count)
 
 
 def _actions(events, sid=None):
@@ -142,6 +158,7 @@ def test_interval_runs_immediately_then_after_end(env):
     sid = sched.create(_spec(trigger={"type": "interval", "minutes": 30}))["id"]
     sched.tick()
     _settle(engine, sched, sid)
+    _wait_finished(events, sid, 1)  # 第一轮的 finished 先发出，再拨时钟触发第二轮
     st = sched.schedules[sid].state
     assert st.last_status == "succeeded" and st.last_success is not None
     assert st.next_run == st.last_ended + timedelta(minutes=30)
@@ -154,6 +171,7 @@ def test_interval_runs_immediately_then_after_end(env):
     sched.tick()
     _settle(engine, sched, sid)
     assert len(engine.task_history()) == 2
+    _wait_finished(events, sid, 2)
     assert _actions(events, sid) == ["created", "started", "finished", "started", "finished"]
 
 
@@ -335,11 +353,72 @@ def test_module_trigger_failure_backoff(env):
     assert st.failures == 1 and st.next_run == st.last_attempt + timedelta(minutes=20)
 
 
-def test_persistence(env, tmp_path, detector):
+class _ObservedLock:
+    """包装调度器的 RLock：被 watch 的线程每次进入锁时，先置位 event，再去抢内层锁。
+
+    其他线程直接转发。调度器里只用 `with self._lock`，所以只需 __enter__ / __exit__。
+    """
+
+    def __init__(self, inner):
+        self._inner = inner
+        self._thread = None
+        self._event = None
+
+    def watch(self, thread, event) -> None:
+        self._thread, self._event = thread, event
+
+    def __enter__(self):
+        if self._event is not None and threading.current_thread() is self._thread:
+            self._event.set()
+        return self._inner.__enter__()
+
+    def __exit__(self, *exc):
+        return self._inner.__exit__(*exc)
+
+
+def test_settle_waits_for_on_done_to_finish(env, monkeypatch):
+    """回归：_on_done 清空 running_task 后、更新 failures / next_run 前停住，_settle 必须拿锁等它。
+
+    全程用 Event 握手，没有任何时间假设：
+    - 补丁版 _count_failure 在回调持锁、running_task 已清空时 entered.set()，
+      然后一直等 attempted（测试线程来抢锁了）才继续；
+    - 测试线程在 tick 之后布防 _ObservedLock，_settle 一进锁就置位 attempted。
+    修复版 _settle 进锁时置位 attempted、阻塞在内层锁上，回调放行并释放锁后它才返回，断言必然通过；
+    旧版 _settle 不碰锁，直接返回，attempted 必然没被置位，断言必然失败。
+    """
     engine, sched, clock, _ = env
+    QuickTask.due = clock()
+    sid = sched.create(_spec(config={"fail": True}, trigger={"type": "module", "min_interval_minutes": 10}))["id"]
+    lock = _ObservedLock(sched._lock)
+    monkeypatch.setattr(sched, "_lock", lock)
+    orig = sched._count_failure
+    entered, attempted = threading.Event(), threading.Event()
+
+    def held_count_failure(s):
+        entered.set()
+        assert attempted.wait(5)
+        orig(s)
+
+    monkeypatch.setattr(sched, "_count_failure", held_count_failure)
+    sched.tick()
+    try:
+        assert entered.wait(5)
+        st = sched.schedules[sid].state
+        assert st.running_task is None and st.failures == 0  # 确认停在了中间状态
+        lock.watch(threading.current_thread(), attempted)  # 必须在 tick 之后布防
+        _settle(engine, sched, sid)
+        assert attempted.is_set(), "_settle 没拿调度锁就返回了，会读到 _on_done 的中间状态"
+    finally:
+        attempted.set()  # 无论成败都放行回调，避免卡住
+    assert st.failures == 1 and st.next_run == st.last_attempt + timedelta(minutes=20)
+
+
+def test_persistence(env, tmp_path, detector):
+    engine, sched, clock, events = env
     sid = sched.create(_spec(name="持久化"))["id"]
     sched.tick()
     _settle(engine, sched, sid)
+    _wait_finished(events, sid, 1)  # _on_done 的 save() 在锁外，等它做完再让别的 save 进来
     sched.set_paused(True)
     again = Scheduler(engine, clock=clock)
     assert again.paused is True
