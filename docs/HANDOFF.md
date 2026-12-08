@@ -1,6 +1,6 @@
 # HANDOFF
 
-> 新会话从这里读起。上次更新：2026-12-07（**B14i2 已通过**：用户「通过，高胜率段尾部校准可以不做，预期胜率符合大体表现就行」——搜索里「对方会禁我方哪名」改用后禁头，`rta audit` 加后禁命中 / 近邻核对，新工具 `tools/rta_ban_mix.py`；审核前按多 agent 流程做了 GPT 代码评审。**B14i2 的改动没提交**（B14j3 已提交 `f6677c1`）。**没有排定的下一块**，见「下一块」）
+> 新会话从这里读起。上次更新：2026-12-08（**发布 0.4.0-beta.3（测试版，带 RTA）**：用户「对目前的版本做一个review，没有问题后推送并发布一个beta版本release」——B14i2 已提交（`801e492`）；发版前按 multi-model-dev 流程对 0.4.0-beta.2 以来随包的运行时代码做了 GPT 代码评审，修了英雄数据更新的 2 处；已推送、GitHub 预发布，0.3.0 仍是 Latest。**没有排定的下一块**，见「下一块」）
 
 ## 当前进度
 - **B01 骨架 + 模块契约 + MuMu 设备层**：✅ 已通过，记录见 [reviews/B01.md](reviews/B01.md)。
@@ -99,13 +99,17 @@
   - 用 B14i1 的结构重训：测试段 11-08 ~ 11-14 n11 **0.6178**（B14j2 0.6229、B14i1 0.6181），12-01 留出日 **0.6052**（B14j2 0.6279）；后禁头第一名 61.4% / 0.9442；高估修正常数重量仍 1.50%。随包主模型 289 名、`second/` 281 名英雄（多了赛西莉亚，和刚过词表门槛的米勒莎 / 缪伊 / 绊爱）；默认英雄池赛西莉亚第 4、丽迪卡出去。
   - 审核时接受的：**自对弈 ≥ 90% 7 局 / ≥ 95% 1 局**（旧随包 3 / 0）——同样的阵容 B14i1 结构就会给更高分；真实对局上新结构报 ≥ 90% 时和 B14j2 一样准，报 ≥ 95% 时三个模型都高估约 5 个点（实际 91–92%）。audit 里预禁比旧随包那次慢 80%，同机交替计时新旧一样快（用户晚上在用电脑）。
   - 全量 `1224 passed, 9 skipped`；GPU 环境 58 个；前端 60 个 + typecheck；`rta model --check` parity 通过、一批 256 场 35 ms。
-- **B14i2 RTA：搜索接入后禁头**：✅ 已通过（2026-12-07，用户：「通过，高胜率段尾部校准可以不做，预期胜率符合大体表现就行」），记录见 [reviews/B14i2.md](reviews/B14i2.md)。**改动没提交**（代码、测试、文档都在主工作区）。
+- **B14i2 RTA：搜索接入后禁头**：✅ 已通过（2026-12-07，用户：「通过，高胜率段尾部校准可以不做，预期胜率符合大体表现就行」），记录见 [reviews/B14i2.md](reviews/B14i2.md)。已提交（`801e492`），随 0.4.0-beta.3 发布。
   - 搜索的后禁博弈里「对方禁我方哪名」从整体后禁率换成后禁头（`search.ban_dist`，每个模型用自己的；旧格式回退到整体后禁率）。常数用新工具 `tools/rta_ban_mix.py` 在测试段上按 log loss 定，后禁头原样最好（T = 1、λ = 0、floor = 0）。后禁预测第一名命中 62.3%（整体后禁率 44.5%）；同机交替计时一样快；和开工时的代码比，冷门比例不变，自对弈 ≥ 90% / ≥ 95% 仍 7 / 1（70 局阵容完全一样）。
   - `rta audit` 加 `ban`（后禁预测命中）和 `near`（近邻核对：自对弈阵容在真实对局里找相近的，按搜索说的分档，测试期另给切分模型的预测，区间按真实对局聚类）；`--lineups` 拿以前那次 audit 的阵容来算。
   - 高胜率段：近邻核对里切分模型对相近真实对局的预测和真实大体对得上，搜索说的和真实的差距来自相近对局不是同一组对阵；能确认的只有 B14j3 量到的尾部（报 ≥ 95% 实际 91–92%），**用户定不做尾部校准**。
   - 代码评审（用户要求按 multi-model-dev 流程，GPT-6.2 Astra 3 轮）：修了 3 个 major（`Advisor` 要求第二个模型词表是主模型的子集、调参工具按原始编号对被禁英雄、近邻区间按真实对局聚类）和 2 个 minor，1 个 minor 说明理由没改。
   - 全量 `1239 passed, 9 skipped`；前端 60 个 + typecheck；`rta model --check` parity 通过。
   - 会话里在 Linux 沙盒跑了 `git worktree prune`，误删了 `.claude/worktrees/` 下 15 个旧 worktree 的登记（没丢提交）。用户让「用不到的话顺手清理掉」：核对过内容都已并入 main，删了 16 个旧目录（约 6.5 GB）；之后用户又让删掉 27 个已合并的本地分支，**本地只剩 `main`**；**`b14b-rta-winrate-model-2f2020` 留着**，GPU 训练环境 `engine/.venv-rocm` 在它里面（它已经不是 git worktree 了，只当放环境的目录用）。详见审核记录「已知问题」第 7 条。
+- **发布 0.4.0-beta.3（测试版）**（2026-12-08，用户：「对目前的版本做一个review，没有问题后推送并发布一个beta版本release」；见「打包」）：
+  - 先把已通过的 B14i2 提交（`801e492`）。发版评审按 multi-model-dev 流程（任务卡 `.ai/tasks/REL-b3.md`，risk: medium → GPT-6.2 Astra）：范围是 0.4.0-beta.2 以来**随安装包发布、玩家会跑到的代码**（`api/rta.py`、`core/rta` 的 search / model / priors / speed / pool / encode / herostats、`core/data/hero_update.py`、前端三处文字）；训练、采集、audit、tools 这类开发用代码不在范围（B14i2 那部分已评审过 3 轮）。做法：造一个评审基线（0.4.0-beta.2 的这些文件 + 其余文件取当前版本），用 Linux 临时 worktree 当 `--target`，diff 就只剩运行时代码（约 63KB），评审完删掉临时 worktree 和基线引用。
+  - 第 1 轮：1 major + 3 minor。**修**：`hero_update._fetch_cards` 只收 `face_id` 是非空字符串的卡片（混进整数编号时排序 / 判断前缀抛异常，接口层只接 `UpdateError`，点「更新」会 500）；神器 `totalPages` 解析多接 `OverflowError`（`f078fc7`）。增量复审又提 1 个 major：角色列表下载成功时，以前收录的 Wiki 独占英雄这次没被收进来（卡片编号不对 / 卡片缺了 / 详情下载失败）就会被删 → 改成原样留着，和 e7.wiki 连不上时同一口径（`c85d5a4`）。第 2 次增量复审只剩 2 个 minor，**不改**：`RtaModel.run` 空批次返回 None（0.4.0-beta.2 时空批次也是抛异常，运行时走不到）、`herostats` 停采按累计而不是连续计数（开发用采集）。三轮 LEAK_CHECK 都是 clean，结果在 `.ai/runs/20261207-21*-review-REL-b3-*`。实现由 Sonnet 子代理在 worktree 里做，主控审 diff、在 Windows 上合并。
+  - 检查：全量 pytest（B14i2 提交后）`1239 passed, 9 skipped`（26 分钟，机器上开着 Steam 和虚拟机）；修复合并后 `test_heroes` + `test_api` 76 passed；前端 60 passed、typecheck 通过；`rta model --check` parity 通过。
 
 ## 已有能力
 ### 设备（B01）
@@ -273,7 +277,11 @@
 ### 打包（B10，详见 architecture.md「打包发布」和 reviews/B10.md）
 - `cd engine && python -m uv run --group build python packaging/build.py`：检查 5 处版本号 → PyInstaller onedir → 冒烟测试（不碰设备）。产物 `engine/dist/e7engine/` 约 272MB、352 个文件。
 - `cd app && pnpm bundle`（= `tauri build --config src-tauri/tauri.bundle.conf.json`）：安装包 `app/src-tauri/target/release/bundle/nsis/第七史诗助手_<版本>_x64-setup.exe`，约 96MB。
-- **当前发布 0.3.0（正式版）+ 0.4.0-beta.2（测试版）**（GitHub Releases）：
+- **当前发布 0.3.0（正式版）+ 0.4.0-beta.3（测试版）**（GitHub Releases）：
+  - 测试版 0.4.0-beta.3（2026-12-08，B14i2 之后，发版前的代码评审见「当前进度」）：带 B14j1–B14j3 / B14i1 / B14i2（新随包模型 289 名含茉萝 / 优芬妮 / 赛西莉亚、后禁按阵容预测、新英雄的速度表、priors 补采、e7.wiki v2 接口）。版本号提交 `b4c2e16`、标签 `v0.4.0-beta.3`，GitHub 预发布（0.3.0 仍是 Latest）。引擎 277 MiB（build.py 报 291 MB）、2647 个文件，冒烟测试全过（advise 1215 ms、preban 1201 ms，RTA 模型 parity 通过，随包英雄 392 名）；安装包 111.68 MiB，SHA256 `beb2c682c23b4656f84e49a772b6b4d16dd9528b6d7ebad6926eee93cc1f82c5`。直接跑 `target/release/e7helper.exe`（临时数据目录、`--no-connect --paused`，脚本 `.ai/release/launch-check.ps1`）：5.5 秒拉起随包引擎，版本 0.4.0-beta.3、`features.rta = true`、模型 289 名、后禁头有、默认英雄池 60 名含赛西莉亚 / 优芬妮；关窗口后引擎退出。
+  - **`bump_version.py` 的 `uv lock` 这次失败了**（全局 Python 跑也一样）：锁着的 `opencv-python-headless 5.0.0.93`（B02 起）在镜像上只有源码包，版本号一变 uv 就要重算它的元数据，构建环境装到的新版 scikit-build 没有 `skbuild.cmaker.CMaker`，构建失败；`--offline` 也一样。和以前几次一样 `uv.lock` 只需要改 `e7helper` 的版本那一行（`0.4.0b2` → `0.4.0b3`），手改后 `uv lock --check` 通过、`uv run` 正常；`cargo update --workspace --offline` 单独跑。以后发版照这个做，或者哪天把 opencv 升到有 wheel 的版本。
+  - **`git push` 直连 GitHub 这次被重置**（`Recv failure: Connection was reset`，`Test-NetConnection github.com -Port 443` 不通），`gh` 正常。用户的系统代理（Clash Verge `127.0.0.1:7897`）开着：只对这一条命令加 `git -c http.proxy=http://127.0.0.1:7897 push …`，没改全局配置（全局代理 11-08 按用户要求删了）；`gh release create` 前设 `HTTPS_PROXY` 同一个地址。推送 3 秒。
+- 以前的发布（2026-11-08，B14g2 之后）：
   - 测试版 0.4.0-beta.2（2026-11-08，B14g2 之后）：带 B14g1 / B14g2 的修正（段位只影响先动、胜率按先动概率混合）。引擎 290MB、2641 个文件，冒烟测试全过（advise 1013 ms、preban 1066 ms，RTA 模型 parity 通过）；安装包 111.09 MiB，SHA256 `f31c7f74bcc4da2c76b9624e914c103719b28cf15e4461674067520582b2753c`。直接跑 `target/release/e7helper.exe`（临时数据目录、`--no-connect --paused`）：4.0 秒拉起随包引擎，版本 0.4.0-beta.2、`features.rta = true`、模型 274 名、有速度表、默认英雄池 60 名。冻结引擎 `rta advise` 跑复现用例：执行官维德瑞 + 奥芙 59.9%（挑战者 vs 战神）/ 61.5%（传说 vs 传说），和开发环境一致。推送 4 秒、上传 23 秒。
   - `bump_version.py` 要用全局 Python 直接跑（`python packaging/bump_version.py …`），经 `uv run` 跑时 venv 里没有 uv，改完 5 处后在 `uv lock` 那步失败；失败后用全局 Python 重跑同一个版本号就行（5 处会「原样替换」，再更新两个锁文件）。
 - 以前的发布（2026-11-07，B14e2 之后）：
@@ -587,7 +595,6 @@ B14i2 之后 ROADMAP 里没有排定的下一块。可选的（开工前都先�
 - **ss22 重训**：ss22 按前几季的间隔约 12 月中开（没核实）。开赛、新英雄养成后照「重训流程」做；**要不要采国际服每次先问用户**（`engine/tools/rta_crawl_shards.ps1`）。B14i2 起重训后多跑一个 `tools/rta_ban_mix.py`；顺带用 B14j3 的 `calib.py` 量一次尾部，记下数字就行（用户定不做尾部校准）。
 - **B14d2**（站位 / 快速分析 / 英雄统计）：等 ss22 数据重采后再做（用户意见）。
 - **B15+ 扩展模块**：装备扫描 → GVG 作业查询 → 兑换码 → 资源统计，每个单独立项。
-- B14i2 的改动没提交：开新块前问用户要不要先提交。
 - `.claude/worktrees/` 现在只剩 `b14b-rta-winrate-model-2f2020`（放 GPU 训练环境，不是 git worktree 了，别删）；以后想挪到主目录可以用 `tools/setup_rocm_venv.ps1` 在 `engine/` 下重建 `.venv-rocm`，再改 HANDOFF / 复核命令里的路径。27 个已合并的本地分支 B14i2 收尾时按用户意见删了（`git branch -d`），本地只剩 `main`。
 
 ## B14i1 RTA：后禁头 + 后禁后单独参数（模型）——✅ 已通过（2026-12-02）
