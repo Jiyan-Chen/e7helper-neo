@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -108,7 +109,7 @@ def save(pool: Pool, path: Path | None = None) -> Pool:
     path = path or default_path()
     pool = pool.model_copy(update={"updated": time.strftime("%Y-%m-%dT%H:%M:%S"), "default": False})
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
+    tmp = path.with_suffix(f".{threading.get_ident()}.tmp")  # 带线程号：两次保存重叠时不共用临时文件
     tmp.write_text(json.dumps(pool.model_dump(mode="json"), ensure_ascii=False, indent=1), encoding="utf-8")
     os.replace(tmp, path)
     return pool

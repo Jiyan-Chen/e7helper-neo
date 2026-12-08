@@ -1,5 +1,6 @@
 """B14b：随包的 RTA 模型（assets/data/rta/）能加载、和 parity 样例一致、推理够快（不需要 torch）。"""
 
+import json
 import math
 import time
 
@@ -18,6 +19,33 @@ def test_bundled_model_loads_and_matches_parity():
     res = m.check()
     assert res["ok"], res
     assert m.load_seconds < 1.0
+
+
+def _parity_copy(tmp_path):
+    """随包模型（只要 model.onnx / meta.json / parity.json 三个文件）的副本，→ (目录, parity 内容)。"""
+    src = rmodel.bundled_dir()
+    for f in (rmodel.MODEL_FILE, rmodel.META_FILE, rmodel.PARITY_FILE):
+        (tmp_path / f).write_bytes((src / f).read_bytes())
+    return tmp_path, json.loads((tmp_path / rmodel.PARITY_FILE).read_text(encoding="utf-8"))
+
+
+def test_check_fails_on_nan_not_in_first_case(tmp_path):
+    """CR-model #8：参考胜率里的 NaN 在第 2 个样例（不是第一个）也要判失败（Python 的 max 会把它吞掉）。"""
+    folder, parity = _parity_copy(tmp_path)
+    assert rmodel.RtaModel(folder).check()["ok"]
+    parity["cases"][1]["win"] = float("nan")
+    (folder / rmodel.PARITY_FILE).write_text(json.dumps(parity), encoding="utf-8")
+    assert not rmodel.RtaModel(folder).check()["ok"]
+
+
+def test_check_fails_when_outsider_enters_top8(tmp_path):
+    """CR-model #7：参考前 8 名之外的英雄概率超过参考第 8 名（挤进前 8）要判失败，只核对名单内的概率发现不了。"""
+    folder, parity = _parity_copy(tmp_path)
+    case = next(c for c in parity["cases"] if c.get("top"))
+    assert len(case["top"]) == 8
+    case["top"].pop(0)  # 参考名单少了概率最高的那个 = 它成了「榜外」，概率比名单里的第 8 名高
+    (folder / rmodel.PARITY_FILE).write_text(json.dumps(parity), encoding="utf-8")
+    assert not rmodel.RtaModel(folder).check()["ok"]
 
 
 def test_second_vocab_is_inside_main():

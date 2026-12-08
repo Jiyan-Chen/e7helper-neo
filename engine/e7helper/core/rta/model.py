@@ -245,14 +245,21 @@ class RtaModel:
                      for i, c in enumerate(parity["cases"]))
         diffs = [abs(ev.win[i] - c["win"]) for i, c in enumerate(parity["cases"])]
         diffs += [abs(ev.heads[i, h] - p) for i, c in enumerate(parity["cases"]) for h, p in enumerate(c.get("heads", []))]
-        win_diff = float(max(diffs))
+        # 用 np.max：有 NaN 就整个是 NaN（Python 的 max 在 NaN 不是第一个时会漏掉），下面的 <= tol 自然判失败
+        win_diff = float(np.max(diffs))
         # 前 8 名每名的概率都对得上，名次自然一致（只有概率差 < 容差的并列可能换位）
-        pick_diff = float(max((abs(ev.picks[i, self.vocab.hero(code)] - p) for i, c in enumerate(parity["cases"])
-                               for code, p in c.get("top", [])), default=0.0))
+        pick_diff = float(np.max([abs(ev.picks[i, self.vocab.hero(code)] - p) for i, c in enumerate(parity["cases"])
+                                  for code, p in c.get("top", [])], initial=0.0))
+        # 反过来：参考名单之外的英雄，概率不能超过参考第 8 名（否则它挤进了前 8），算进 pick_diff
+        for i, c in enumerate(parity["cases"]):
+            if c.get("top"):
+                rest = ev.picks[i].copy()
+                rest[[self.vocab.hero(code) for code, _ in c["top"]]] = 0.0
+                pick_diff = float(np.max([pick_diff, rest.max() - min(p for _, p in c["top"])]))
         # B14i1：有后禁头的模型，选完的局面每一手被禁的概率也要对得上（样例里有 ban、模型却没有后禁头算不一致）
         want_ban = [(i, c["ban"]) for i, c in enumerate(parity["cases"]) if "ban" in c]
         ban_ok = not want_ban or ev.ban is not None
-        ban_diff = float(max((abs(ev.ban[i, j] - p) for i, b in want_ban for j, p in enumerate(b)), default=0.0)) \
+        ban_diff = float(np.max([abs(ev.ban[i, j] - p) for i, b in want_ban for j, p in enumerate(b)], initial=0.0)) \
             if ev.ban is not None else 0.0
         return {"cases": len(states), "encode_ok": enc_ok, "win_diff": win_diff, "pick_diff": pick_diff,
                 "ban_cases": len(want_ban), "ban_diff": ban_diff, "tolerance": tol,

@@ -1,6 +1,6 @@
 # HANDOFF
 
-> 新会话从这里读起。上次更新：2026-12-08（**发布 0.4.0-beta.3（测试版，带 RTA）**：用户「对目前的版本做一个review，没有问题后推送并发布一个beta版本release」——B14i2 已提交（`801e492`）；发版前按 multi-model-dev 流程对 0.4.0-beta.2 以来随包的运行时代码做了 GPT 代码评审，修了英雄数据更新的 2 处；已推送、GitHub 预发布，0.3.0 仍是 Latest。**没有排定的下一块**，见「下一块」）
+> 新会话从这里读起。上次更新：2026-12-08（**B14k 全量代码评审后的修复：✅ 已通过**。RTA 搜索 / 模型 / priors / 速度表 / 英雄池 / 英雄数据更新做了一次全量代码评审，用户定下评审口径（`AGENTS.md`），按口径修了 12 条；4 次修复已合进**本地 main（`d39f821`），没推送**，审核记录和 ROADMAP / HANDOFF 的改动还没提交。**没有排定的下一块**，见「下一块」）
 
 ## 当前进度
 - **B01 骨架 + 模块契约 + MuMu 设备层**：✅ 已通过，记录见 [reviews/B01.md](reviews/B01.md)。
@@ -110,6 +110,11 @@
   - 先把已通过的 B14i2 提交（`801e492`）。发版评审按 multi-model-dev 流程（任务卡 `.ai/tasks/REL-b3.md`，risk: medium → GPT-6.2 Astra）：范围是 0.4.0-beta.2 以来**随安装包发布、玩家会跑到的代码**（`api/rta.py`、`core/rta` 的 search / model / priors / speed / pool / encode / herostats、`core/data/hero_update.py`、前端三处文字）；训练、采集、audit、tools 这类开发用代码不在范围（B14i2 那部分已评审过 3 轮）。做法：造一个评审基线（0.4.0-beta.2 的这些文件 + 其余文件取当前版本），用 Linux 临时 worktree 当 `--target`，diff 就只剩运行时代码（约 63KB），评审完删掉临时 worktree 和基线引用。
   - 第 1 轮：1 major + 3 minor。**修**：`hero_update._fetch_cards` 只收 `face_id` 是非空字符串的卡片（混进整数编号时排序 / 判断前缀抛异常，接口层只接 `UpdateError`，点「更新」会 500）；神器 `totalPages` 解析多接 `OverflowError`（`f078fc7`）。增量复审又提 1 个 major：角色列表下载成功时，以前收录的 Wiki 独占英雄这次没被收进来（卡片编号不对 / 卡片缺了 / 详情下载失败）就会被删 → 改成原样留着，和 e7.wiki 连不上时同一口径（`c85d5a4`）。第 2 次增量复审只剩 2 个 minor，**不改**：`RtaModel.run` 空批次返回 None（0.4.0-beta.2 时空批次也是抛异常，运行时走不到）、`herostats` 停采按累计而不是连续计数（开发用采集）。三轮 LEAK_CHECK 都是 clean，结果在 `.ai/runs/20261207-21*-review-REL-b3-*`。实现由 Sonnet 子代理在 worktree 里做，主控审 diff、在 Windows 上合并。
   - 检查：全量 pytest（B14i2 提交后）`1239 passed, 9 skipped`（26 分钟，机器上开着 Steam 和虚拟机）；修复合并后 `test_heroes` + `test_api` 76 passed；前端 60 passed、typecheck 通过；`rta model --check` parity 通过。
+- **B14k RTA：全量代码评审后的修复（RTA + 英雄数据）**：✅ 已通过（2026-12-08，用户：「审核通过」），记录见 [reviews/B14k.md](reviews/B14k.md)。
+  - 用户要求对 RTA 搜索 / 模型 / priors / 速度表 / 英雄池 / 英雄数据更新做全量代码评审、按 multi-model-dev 流程用子会话管理、按 GPT 额度并发。做法：每块建一个「HEAD 把这块文件清空」的基线 ref（`refs/review/CR-*`），GPT-6.2 Astra 评审，Claude 子会话逐条核实：0 critical、6 major、64 minor（本地 `.ai/reviews/CR-*.triage.md`、`CR-summary.md`）。
+  - 用户看完认为大部分结论正常使用碰不到（「gpt 系的模型把简单的需求搞得过于复杂了」）→ `AGENTS.md` 加「评审口径」（`49ab593`，已提交）；按口径重筛（`CR-filtered.md`）。预禁超时约 1 秒**不修**（「超时 5s 内都能接受」）；开发工具里会把坏模型发出去的几条「一起修」。
+  - 4 张修复卡（`.ai/tasks/K-*.md`），Claude 子代理在 worktree 里实现、主控预检、GPT 评审后合并：K-search（冷门池英雄最多补 12 名进候选；「差距不明显」只在同一层比）、K-speed（先动概率的占位里带上赫尔赛蒂的全场限速）、K-heroes（详情图标补下、缺卡不冲掉中文名、错误详情不覆盖、只有神器变了也 reload、临时文件名带线程号）、K-model（缺校准拒绝导出、导出原子化 + 误差拦截、`check()` 不漏 NaN 和榜外英雄）。GPT 意见按口径改了 2 条、其余说明理由不改，没再复审。
+  - 全量 `1265 passed, 10 skipped, 2 failed`（两条 `test_rta_model.py` 计时断言，机器负载 5–6；旧代码同样失败）；导出测试在临时 CPU torch 环境 11 passed；`rta audit` 新旧持平（advise p95 5.26 → 5.25 s，预禁 p95 2.46 / 4.46 → 3.35 / 4.86 s，自对弈 ≥ 90% 都是 2 局）。
 
 ## 已有能力
 ### 设备（B01）
@@ -447,6 +452,13 @@
 - `rta audit`：`--parts` 默认 `rare,selfplay,follow,ban,near`；`--ban 1000`（后禁预测命中，切分模型）；`near`（近邻核对，`NEAR_LEVELS` 4/3 ~ 2/2，`CLAIM_BINS` 分档，我方 ≥ 3 人的档给测试期的切分模型预测，± 按真实对局聚类，`distinct` = 不同的真实对局数）；`--lineups <audit.json>` 用以前那次的自对弈阵容。新加的两项用种子 + 1，前三项和以前可比。
 - 日志和临时脚本在 `F:\e7helper-data\rta\logs\b14i2\`：`base\`（开工时代码的快照；拿它跑 CLI 要**在它的 `engine\` 下**跑，见「坑」）、`paired_timing.py`（旧代码 / 新代码同机交替计时，按文件路径载入旧 `search.py`）、`pipeline*.ps1`（隐藏的流水 + `load.txt` 负载记录）、`audit-before.json` / `audit-after2.json`、`near-*3.json`、`ban-mix.json`。
 
+### 全量评审后的修复（B14k，详见 reviews/B14k.md）
+- `search.SearchConfig.pool_rare_max = 12`：我方英雄池里过不了筛的冷门英雄按先验最多补这么多名进候选。`my_output` 的 `close` / `gap` 只和同一层（`end`、`depth`）比。
+- `speed.FirstCalc.fills(grade, cap, kind)` / `fill_cap` / `fill_q`：赫尔赛蒂没被选、没被预禁时，占位分「没有她 / 在 a 方 / 在 b 方」三支按她在各手占位里的占比合并；`prob(..., exclude=)`、`prob_batch(..., fill_cap=)`。`ids_first_probs` / `match_first_probs` / `state_first_probs` 认出她被预禁。中局一次先动概率约慢 0.4–0.6 秒，整次 advise 约 +3–5%。
+- 英雄数据更新：`HeroDetail.icon_urls`（`hero_detail.icon_files`），每次更新补下缺的图标；旧详情没有 `icon_urls`、图标有缺时重下一次详情；`UpdateResult.artifacts_changed`。
+- 导出：`write_bundle(..., allow_identity_calibration=False)`，校准不是 dict 就拒绝；写到同级 `.<out>.tmp`，onnxruntime / torch 误差 < `ONNX_TOL = 1e-3` 才替换。`rta export` 失败退出码 2。
+- `AGENTS.md`「评审口径」：GPT 评审只报玩家正常使用会碰到的问题、每条写触发路径。以后的评审任务卡都按它来。
+
 ### 模块与 CLI（B01，B03 / B08 更新）
 - 模块：继承 `TaskModule` / `AssistantModule`，放到 `e7helper/modules/<id>/` 就会被自动发现。参考 `modules/hello/`。
 - CLI：`doctor`、`bench`、`screenshot`、`tap`、`modules`、`run <id> [-c JSON] [-t 超时]`（经 runtime）、`scene [-f 图片] [--dismiss] [--watch]`、`capture`（新增 `--tap`）、`match`、`ocr`、`serve`（B08）、`heroes [词] [--update [--bundled]]`（B13）、`rta probe|crawl|report`（B14a，子命令组）、`rta dataset|train|eval|export|model|predict|sim|watch`（B14b）、`rta advise|preban|priors|audit`（B14c）、`rta first|herostats|speed`、`rta crawl --backfill`（B14d1）、`rta train --with-grades --no-first`、`rta predict --dir --first-prob`（B14g1）；`rta advise` / `sim` 按先动概率混合、打印先动时 / 后动时（B14g2）；`rta crawl --priority --shard`、`rta dataset --exclude 英雄@日期 --extra 赛季:英雄 --extra-until`（B14j1）；`rta audit --ban --lineups`、`--parts` 多 `ban,near`（B14i2）。
@@ -588,9 +600,14 @@
   - 拆成 B14j1（数据）/ B14j2（重训）/ B14j3（新英雄数据多了再训）是我定的、用户同意；用户要「现在先训一版」，不等数据稳定。
   - B14j3（2026-12-02 ~ 12-03，用户定）：先于 B14i2、直接用 B14i1 的结构重训（新数据只训一次、随包只换一次）；采集中断后不补采；优芬妮从 11-21 起、赛西莉亚去掉上线当天，补进来的对局不按段位筛；赛西莉亚进默认英雄池（默认池改成按折成整季的次数排，不再点名收录）；**自对弈 ≥ 90% / ≥ 95% 门槛因为新结构的尺度没过，照现状接受**（「Accept, pass review」），高胜率段的高估留给 B14i2 和高估修正常数、近邻核对一起看。
 - B14i2（2026-12-04 ~ 12-07，用户定）：「对方会禁谁」的常数按测试段 log loss 定（audit 的命中率只做验收）；高胜率段只量、不改模型输出；不采国际服；不等机器空闲直接跑数（「台式工作站影响不大」）；**审核时定不做高胜率段的尾部校准**（「预期胜率符合大体表现就行」）。审核前用户要求按 multi-model-dev 流程做代码评审（任务卡 `.ai/tasks/B14i2.md`，评审副本只放这块的改动）。
+- B14k（2026-12-07 ~ 12-08，用户定）：**评审只看玩家正常使用会碰到的**（直接调接口传非法参数、手改本地文件、数据源被篡改、开发工具健壮性、纯理论并发都不报，修法选最简单的），写进 `AGENTS.md`；**预禁 / 推荐超出时间预算 5 秒内可以接受**（开发时给的是极限值）；开发工具里会把坏模型发出去的问题也修。
 
 ## 下一块：还没排定（等用户定）
-B14i2 之后 ROADMAP 里没有排定的下一块。可选的（开工前都先和用户确认）：
+B14k 之后 ROADMAP 里没有排定的下一块。可选的（开工前都先和用户确认）：
+- **B14k 留下的两条**（审核时没定）：① 先动概率的占位不排除已选 / 被预禁的英雄（偏差平均 −0.07、最大 0.61 个点）；② 英雄数据更新时镜像被劫持返回 HTML 不换源（要先问用户在国内点「更新」时见没见过「下载的数据不是 JSON」）。评审结论里其余不修的在本地 `.ai/reviews/CR-filtered.md`。
+- **还没评审的代码**：这次全量评审只做了 RTA 和英雄数据；其余（日常自动化模块、API、GUI 等）要不要评审、怎么排，等用户说。评审任务卡照 `.ai/tasks/CR-brief.md` 的写法，按 `AGENTS.md` 的口径。
+- **B14k 的提交还没推送**（本地 main `d39f821` 比 `origin/main` 多 `49ab593` 和 4 次修复合并），审核记录 / ROADMAP / HANDOFF 的改动没提交；下次发版前一起推。
+- **可以清理的**（用户同意后再删）：`.claude/worktrees/agent-*` 4 个 worktree 和分支 `worktree-agent-*`（都已合进 main；其中两个被标成 locked）、`refs/review/CR-*` 5 个评审基线 ref；Linux 沙盒里的 `scratchpad/review-head`、`scratchpad/old-49ab` 两个临时 worktree。
 - **B14f RTA：画面识别**：见下面「之后：B14f」；什么时候开工等用户说，开工时先问拆法。
 - **ss22 重训**：ss22 按前几季的间隔约 12 月中开（没核实）。开赛、新英雄养成后照「重训流程」做；**要不要采国际服每次先问用户**（`engine/tools/rta_crawl_shards.ps1`）。B14i2 起重训后多跑一个 `tools/rta_ban_mix.py`；顺带用 B14j3 的 `calib.py` 量一次尾部，记下数字就行（用户定不做尾部校准）。
 - **B14d2**（站位 / 快速分析 / 英雄统计）：等 ss22 数据重采后再做（用户意见）。

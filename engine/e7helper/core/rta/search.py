@@ -10,8 +10,9 @@ adv.preban("F", grades=("legend", "emperor"))    # 预禁推荐（先后手不�
 轮到我方时的搜索：
 1. 候选只从选人头先验里取：这一手常见度 ≥ 0.5%，或常见度前 40 且训练数据里被选过 ≥ 1000 次（冷门英雄的搭档 /
    克制项学得不准，B14b 审核；不筛的话一层贪心 85% 挑到冷门英雄，B14c 开工测量）。英雄池里过不了筛的冷门英雄
-   也算候选（靠下面的折扣压住）。英雄池里能选的（没被选、没被禁）不够这一轮要选的名数时，这一轮不限制
-   （B14e2：根上的这一轮标 `pool_short`，第 3 层我方再回应也按同样的规则）。
+   也算候选（靠下面的折扣压住；按先验最多补 `pool_rare_max` 名，全补的话池很大时首层太慢）。英雄池里能选的
+   （没被选、没被禁）不够这一轮要选的名数时，这一轮不限制（B14e2：根上的这一轮标 `pool_short`，第 3 层我方
+   再回应也按同样的规则）。
 2. 扣掉少见选择的高估：一手的单步变化里对出手方有利的那部分，有 (1 − 可信度) 当成模型的高估，从这一手之后的
    所有结果里扣掉（冷门英雄的高估在它上场后一直都在，后面几手、后禁都会带着）。可信度 = q / (q + 1.5%)
    （q = 这一手的常见度）× min(1, 被选次数 / 1000)。按切分模型在没见过的测试期上量的：模型说「这一手能提升」的
@@ -71,6 +72,7 @@ class SearchConfig:
     min_common: float = 0.005  # 这一手常见度 ≥ 这个就算候选
     keep_top: int = 40  # 或者常见度前这么多名、而且训练数据里不冷门
     rare_picks: int = 1000  # 训练数据里被选少于这么多次 = 冷门
+    pool_rare_max: int = 12  # 英雄池里过不了筛的冷门英雄最多补这么多名（按先验从高到低）
     trust_c: float = 0.015  # 每一手的变化 × q / (q + trust_c)
     stage2: int = 24  # 第 2 层算几个候选
     stage3: int = 8  # 第 3 层算几个候选
@@ -514,7 +516,8 @@ class _Search:
 
     def eligible(self, prior: np.ndarray, mine: bool, need: int = 1) -> list[int]:
         """先验 prior [V]（不能选的是 0）→ 候选（按先验从高到低）。我方有英雄池时只在池里选，
-        池里过不了筛的冷门英雄排在最后（靠打折压住）；池里能选的不到这一轮要选的 need 名时不限制（B14e2）。"""
+        池里过不了筛的冷门英雄按先验补前 pool_rare_max 名、排在最后（靠打折压住）；池里能选的不到这一轮要选的
+        need 名时不限制（B14e2）。"""
         cfg = self.cfg
         ids = np.flatnonzero(prior > 0)
         pool = mine and self.limited(prior, need)
@@ -525,7 +528,8 @@ class _Search:
         ok = (prior[ids] >= cfg.min_common) | (top & (self.counts[ids] >= cfg.rare_picks))
         keep = [int(i) for i in ids[ok]]
         if pool:
-            keep += [int(i) for i in ids[~ok] if self.counts[i] < cfg.rare_picks]
+            # 池里的冷门英雄按先验只补前 pool_rare_max 名：全补的话池很大时首层两两组合太多，一手要等十几秒
+            keep += [int(i) for i in ids[~ok] if self.counts[i] < cfg.rare_picks][:cfg.pool_rare_max]
             if len(keep) < need:  # 池很大、够数的都排在前 40 名以后又不常见：池里能选的全算
                 keep = [int(i) for i in ids]
         return keep
@@ -912,8 +916,15 @@ class _Search:
         cfg = self.cfg
         k = rules.left_in_turn(self.n)
         prot = protected_index(self.n, k)
+        # 差距只和同一层（end、depth 都相同）的比：截断时浅一层的分数和深一层的不能直接比。gap = 和这一层第一名的差；
+        # close 只标和第一名同一层的（第一名自己：同一层有次名而且差不到 close_gap）
+        layer = lambda c: (c.end, c.depth)  # noqa: E731
+        lead: dict[tuple[bool, int], _Cand] = {}
+        for c in shown:
+            lead.setdefault(layer(c), c)
+        same = [c for c in shown if layer(c) == layer(shown[0])]
         best = shown[0].score if shown else 0.0
-        runner = shown[1].score if len(shown) > 1 else None
+        runner = same[1].score if len(same) > 1 else None
 
         def response(i: int, c: _Cand) -> dict:
             mv, r = c.responses[i]
@@ -931,8 +942,9 @@ class _Search:
             item = {"heroes": [self.code(h) for h in line], "protected": self.code(line[prot]) if prot is not None else None,
                     "score": c.score, "win": c.win, "worst": c.low,
                     "now": c.res.value + c.corr, "trust": c.move.trust,
-                    "depth": c.depth, "end": c.end, "gap": c.score - best,
-                    "close": bool((best - c.score < cfg.close_gap) if rank else (runner is not None and best - runner < cfg.close_gap)),
+                    "depth": c.depth, "end": c.end, "gap": c.score - lead[layer(c)].score,
+                    "close": bool((layer(c) == layer(shown[0]) and best - c.score < cfg.close_gap) if rank
+                                  else (runner is not None and best - runner < cfg.close_gap)),
                     "common": [float(prior0[i]) for i in line],
                     "rare": [self.code(i) for i in line if self.counts[i] < cfg.rare_picks],
                     "pool_only": [self.code(i) for i in line if in_pool and self.counts[i] < cfg.rare_picks
