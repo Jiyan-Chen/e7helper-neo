@@ -284,7 +284,12 @@ def _fetch_cards(fetch: Fetch) -> dict[str, dict]:
     data = raw.get("data") if isinstance(raw, dict) else None
     if not isinstance(data, list) or not data:
         raise UpdateError("e7.wiki 角色列表格式不对")
-    return {c["face_id"]: _norm_card(c) for c in data if isinstance(c, dict) and c.get("face_id")}
+    # 只收 face_id 是非空字符串的卡片：别的类型（整数等）会让后面按编号排序、判断前缀时抛异常
+    cards = {c["face_id"]: _norm_card(c) for c in data
+             if isinstance(c, dict) and isinstance(c.get("face_id"), str) and c["face_id"]}
+    if not cards:
+        raise UpdateError("e7.wiki 角色列表格式不对")
+    return cards
 
 
 def _fetch_wiki_artifacts(fetch: Fetch) -> list[dict]:
@@ -300,7 +305,7 @@ def _fetch_wiki_artifacts(fetch: Fetch) -> list[dict]:
         meta = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
         try:
             pages = int(meta.get("totalPages") or 1)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):  # 1e400 之类解析成 inf，int(inf) 抛 OverflowError
             pages = 1
         page += 1
     return out

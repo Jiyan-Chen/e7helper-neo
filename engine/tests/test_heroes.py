@@ -591,6 +591,50 @@ def test_update_wiki_only_hero(tmp_path):
     assert moro.name == "兔女郎名侦探茉萝" and moro.stats["cp"] == 22755 and moro.source == ""
 
 
+def test_update_wiki_cards_skip_bad_face_id(tmp_path):
+    """e7.wiki 角色列表里混进 face_id 不是字符串的卡片：跳过它们，正常的卡片（含只有 e7.wiki 收录的英雄）照常处理。"""
+    fetch = _moro_fetch()
+    bad = [{"face_id": 123, "code": "bad-int", "name": "整数编号"}, {"face_id": None, "code": "bad-none", "name": "空"},
+           {"face_id": "", "code": "bad-empty", "name": "空串"}, {"code": "bad-missing", "name": "没有编号"}]
+    fetch.files[hero_update.WIKI_CARDS_URL] = json.dumps(
+        {"data": [bad[0], *CARDS, *bad[1:], MORO_CARD]}, ensure_ascii=False).encode()
+    res = update_heroes(tmp_path, None, fetch=fetch)
+    assert res.wiki_error == "" and res.wiki_only == ["c2187"]
+    by = {h.code: h for h in read_hero_file(tmp_path / "heroes.json").heroes}
+    assert by["c1191"].name == "梅铃" and by["c1191"].aliases == ["meiling", "梅林"]
+    assert by["c2111"].aliases == ["星法", "xingfa"] and by["c2187"].name == "兔女郎名侦探茉萝"
+    assert not any("bad-" in c for c in fetch.calls)
+
+
+def test_update_wiki_cards_all_bad_falls_back(tmp_path):
+    """角色列表里一张 face_id 是字符串的卡片都没有：和 data 为空一样，走 e7.wiki 不可用的回退。"""
+    update_heroes(tmp_path, None, fetch=_wiki_fetch(_herodata_with_slugs()))
+    file = read_hero_file(tmp_path / "heroes.json")
+    fetch = _wiki_fetch(_herodata_with_slugs())
+    fetch.files[hero_update.WIKI_CARDS_URL] = json.dumps(
+        {"data": [{"face_id": 123, "code": "x", "name": "甲"}, {"face_id": None, "name": "乙"}, {"face_id": ""}]}).encode()
+    res = update_heroes(tmp_path, file, fetch=fetch)
+    assert res.wiki_error == "e7.wiki 角色列表格式不对" and not res.changed and res.missing_names == []
+    assert {h.code: h.name for h in read_hero_file(tmp_path / "heroes.json").heroes}["c1191"] == "梅铃"
+    fetch.files[hero_update.WIKI_CARDS_URL] = json.dumps({"data": []}).encode()  # data 为空：同一个回退
+    assert update_heroes(tmp_path, file, fetch=fetch).wiki_error == res.wiki_error
+
+
+def test_update_wiki_artifacts_total_pages_overflow(tmp_path):
+    """神器列表的 totalPages 是 1e400（json.loads 给出 inf）：按 1 页处理，更新照常完成。"""
+    fetch = _wiki_fetch(_herodata_with_slugs())
+    page = hero_update.WIKI_ARTIFACTS_URL + "?page={}&pageSize=" + str(hero_update.WIKI_ARTIFACTS_PAGE)
+    body = '{"data": [{"name": "深渊王冠", "nameEn": "abyssal crown", "icon": "icon_art5_5"}], "meta": {"totalPages": 1e400}}'
+    assert json.loads(body)["meta"]["totalPages"] == float("inf")
+    fetch.files[page.format(1)] = body.encode()
+    res = update_heroes(tmp_path, None, fetch=fetch)
+    assert res.wiki_error == ""
+    assert not any("page=2" in c for c in fetch.calls)
+    arts = json.loads((tmp_path / "artifacts.json").read_text(encoding="utf-8"))
+    assert arts["efm05"]["icon"] == "icon_art5_5"  # 第一页的数据用上了
+    assert {h.code for h in read_hero_file(tmp_path / "heroes.json").heroes} >= {"c2111", "c1191"}
+
+
 def test_update_keeps_release_without_detail(tmp_path):
     update_heroes(tmp_path, None, fetch=_wiki_fetch(_herodata_with_slugs()))
     file = read_hero_file(tmp_path / "heroes.json")
