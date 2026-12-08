@@ -43,7 +43,7 @@ from .hero_db import (
     ARTIFACTS_FILE, DATA_FILE, DETAIL_ICONS_DIR, DETAILS_DIR, ICONS_DIR, STAT_KEYS, Hero, HeroFile, dump_hero_file,
     name_key,
 )
-from .hero_detail import HeroDetail, convert_detail, icon_name
+from .hero_detail import HeroDetail, convert_detail, icon_files, icon_name
 
 log = logging.getLogger(__name__)
 
@@ -181,8 +181,10 @@ def _wiki_only(cards: dict[str, dict], known: set[str], fetch: Fetch) -> list[He
             continue
         try:
             raw = json.loads(fetch(WIKI_ASSETS + WIKI_HERO_PATH.format(slug=card["code"])))
-            out.append(wiki_hero(card, raw if isinstance(raw, dict) else {}))
-        except (UpdateError, ValueError, KeyError, TypeError) as e:
+            if not isinstance(raw, dict) or not isinstance(raw.get("stats"), dict):  # 详情还不全：算失败，沿用以前补上的
+                raise ValueError("详情格式不对")
+            out.append(wiki_hero(card, raw))
+        except (UpdateError, ValueError, KeyError, TypeError, AttributeError) as e:
             log.warning("e7.wiki 新英雄 %s 的详情下载失败，这次先不加：%s", code, e)
     return out
 
@@ -225,6 +227,7 @@ class UpdateResult:
     details: int = 0  # 新下载 / 更新的详情数
     detail_icons: int = 0
     detail_failed: list[str] = field(default_factory=list)
+    artifacts_changed: bool = False  # 神器表（artifacts.json）是否写了新内容
     wiki_error: str = ""  # e7.wiki 角色列表下载失败的原因（这次没更新详情）
     updated: str = ""
 
@@ -342,6 +345,12 @@ def update_heroes(target: Path, current: HeroFile | None, *, fetch: Fetch | None
     n_old = sum(h.source != "wiki" for h in old.values())  # 和现有的 Fribbels 数据比（e7.wiki 补的不算）
     if not heroes or len(heroes) < n_old * MIN_KEEP_RATIO:
         raise UpdateError(f"下载的数据只有 {len(heroes)} 名英雄（现有 {n_old} 名），没有覆盖")
+    # 这次没有卡片（或卡片没有名字）的英雄：沿用现有的中文名和昵称，别因为这次缺数据把它们改回 Fribbels 的
+    # （以前只有英文名的除外：这次 Fribbels 有简中了就用新的）；Fribbels 的其他字段照常更新
+    heroes = [h.model_copy(update={"name": old[h.code].name, "aliases": old[h.code].aliases})
+              if h.code in old and not (cards.get(h.code) or {}).get("name") and old[h.code].name != old[h.code].name_en
+              else h for h in heroes]
+    missing = [en for en in missing if not any(h.name_en == en and h.name != en for h in heroes)]
     fribbels = {h.code for h in heroes}
     if cards:
         heroes += _wiki_only(cards, fribbels, fetch)
@@ -349,12 +358,8 @@ def update_heroes(target: Path, current: HeroFile | None, *, fetch: Fetch | None
         got = {h.code for h in heroes}
         heroes += [h for c, h in old.items() if c not in got and h.source == "wiki"]
     elif old:
-        # e7.wiki 没连上：沿用现有的中文名和昵称，别因为这次缺数据把它们改回 Fribbels 的；
-        # 以前从 e7.wiki 补上的新英雄（Fribbels 还没有）也留着
-        heroes = [h.model_copy(update={"name": old[h.code].name, "aliases": old[h.code].aliases})
-                  if h.code in old else h for h in heroes]
+        # e7.wiki 没连上：以前从 e7.wiki 补上的新英雄（Fribbels 还没有）也留着
         heroes += [h for c, h in old.items() if c not in fribbels and h.source == "wiki"]
-        missing = [en for en in missing if not any(h.name_en == en and h.name != en for h in heroes)]
     heroes.sort(key=lambda h: h.code)
 
     res = UpdateResult(changed=False, total=len(heroes), missing_names=missing, wiki_error=wiki_error,
@@ -377,7 +382,7 @@ def update_heroes(target: Path, current: HeroFile | None, *, fetch: Fetch | None
         log.info("英雄数据已更新：%d 名（新增 %d、删除 %d、变化 %d）", res.total, len(res.added),
                  len(res.removed), len(res.modified))
 
-    _update_artifacts(target, dirs, fetch, zh, wiki=bool(cards))
+    res.artifacts_changed = _update_artifacts(target, dirs, fetch, zh, wiki=bool(cards))
     if icons:
         _update_icons(target, dirs, fetch, heroes, res)
     return res
@@ -390,7 +395,8 @@ def _with_release(h: Hero, dirs: Sequence[Path], old: Hero | None) -> Hero:
     return h.model_copy(update={"released": released}) if released != h.released else h
 
 
-def _update_artifacts(target: Path, dirs: Sequence[Path], fetch: Fetch, zh: dict, wiki: bool) -> None:
+def _update_artifacts(target: Path, dirs: Sequence[Path], fetch: Fetch, zh: dict, wiki: bool) -> bool:
+    """更新神器表；写了盘返回 True。"""
     wiki_list = None
     if wiki:
         try:
@@ -401,7 +407,7 @@ def _update_artifacts(target: Path, dirs: Sequence[Path], fetch: Fetch, zh: dict
         arts = convert_artifacts(json.loads(fetch(ARTIFACTDATA_PATH)), zh, wiki_list)
     except (UpdateError, ValueError, AttributeError) as e:
         log.warning("神器数据下载失败：%s", e)
-        return
+        return False
     merged: dict = {}
     for d in reversed(dirs):
         p = d / ARTIFACTS_FILE
@@ -417,6 +423,8 @@ def _update_artifacts(target: Path, dirs: Sequence[Path], fetch: Fetch, zh: dict
         rows = ",\n".join(f"  {json.dumps(k)}: {json.dumps(v, ensure_ascii=False)}" for k, v in arts.items())
         _write_atomic(target / ARTIFACTS_FILE, ("{\n" + rows + "\n}\n").encode("utf-8"))  # 一件一行
         log.info("神器表已更新：%d 件", len(arts))
+        return True
+    return False
 
 
 def _update_icons(target: Path, dirs: Sequence[Path], fetch: Fetch, heroes: list[Hero], res: UpdateResult) -> None:
@@ -463,39 +471,47 @@ def _wiki_avatar(fetch: Fetch, code: str) -> bytes:
 def _update_details(target: Path, dirs: Sequence[Path], fetch: Fetch, heroes: list[Hero],
                     cards: dict[str, dict], res: UpdateResult, icons: bool) -> None:
     todo = []
+    icon_urls: dict[str, list[str]] = {}  # 编号 → 现有详情引用的图标（重下成功的换成新的）
     for h in heroes:
         card = cards.get(h.code)
         if not card or not h.slug:
             continue
         cur = _read_detail(f"{DETAILS_DIR}/{h.code}.json", dirs)
-        if cur is None or cur.source_updated != str(card.get("update_time") or ""):
+        if cur is not None:
+            icon_urls[h.code] = cur.icon_urls
+        # 旧版本写的详情没有 icon_urls：引用的图标有缺的就重下一次（新详情带上 icon_urls，后面才能补图标）
+        old_missing = cur is not None and not cur.icon_urls and any(
+            not _exists(f"{DETAIL_ICONS_DIR}/{f}", dirs) for f in icon_files(cur))
+        if cur is None or old_missing or cur.source_updated != str(card.get("update_time") or ""):
             todo.append((h, str(card.get("update_time") or "")))
 
-    def one(item: tuple[Hero, str]) -> tuple[str, HeroDetail | None, list[str]]:
+    def one(item: tuple[Hero, str]) -> tuple[str, HeroDetail | None]:
         h, updated = item
         try:
             raw = json.loads(fetch(WIKI_ASSETS + WIKI_HERO_PATH.format(slug=h.slug)))
-            det, need = convert_detail(h.code, raw, updated)
+            det, _ = convert_detail(h.code, raw, updated)
+            if not det.skills:  # 200 的错误对象 / 半成品：别冲掉旧详情，也别记成最新（下次还会重试）
+                raise ValueError("详情里没有技能")
         except (UpdateError, ValueError, AttributeError, TypeError) as e:
             log.warning("详情下载失败 %s：%s", h.code, e)
-            return h.code, None, []
+            return h.code, None
         _write_atomic(target / DETAILS_DIR / f"{h.code}.json",
                       (det.model_dump_json(exclude_defaults=True) + "\n").encode("utf-8"))
-        return h.code, det, need
+        return h.code, det
 
-    need_icons: list[str] = []
     with ThreadPoolExecutor(WORKERS) as pool:
-        for code, det, need in pool.map(one, todo):
+        for code, det in pool.map(one, todo):
             if det is None:
                 res.detail_failed.append(code)
             else:
                 res.details += 1
-                need_icons += need
+                icon_urls[code] = det.icon_urls
     if res.details:
         log.info("英雄详情已更新：%d 名", res.details)
     if not icons:
         return
-    missing = [u for u in dict.fromkeys(need_icons) if not _exists(f"{DETAIL_ICONS_DIR}/{icon_name(u)}", dirs)]
+    # 所有英雄现有详情引用的图标都查一遍，上次没下成功的这次补上
+    missing = [u for u in dict.fromkeys(u for urls in icon_urls.values() for u in urls) if not _exists(f"{DETAIL_ICONS_DIR}/{icon_name(u)}", dirs)]
 
     def icon(url: str) -> bool:
         try:

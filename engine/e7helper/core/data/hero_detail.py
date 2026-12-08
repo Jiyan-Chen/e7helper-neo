@@ -71,6 +71,7 @@ class HeroDetail(BaseModel):
     skills: list[Skill] = Field(default_factory=list)
     exclusive: ExclusiveEquipment | None = None
     source_updated: str = ""  # e7.wiki 角色列表里的 update_time，没变就不重新下载
+    icon_urls: list[str] = Field(default_factory=list)  # 用到的图标在 e7.wiki 上的路径：下载失败的下次更新补下；旧文件没有
 
 
 # ---------------------------------------------------------------- e7.wiki → 我们的格式
@@ -93,6 +94,14 @@ def _rich(raw) -> RichText:
 def icon_name(url: str) -> str:
     """e7.wiki 的图标路径 → 文件名（/static/skills/sk_c2111_1.webp → sk_c2111_1.webp）。"""
     return url.rsplit("/", 1)[-1] if url else ""
+
+
+def icon_files(det: HeroDetail) -> list[str]:
+    """详情里引用的图标文件名（技能、效果、专属装备）。"""
+    names = [det.exclusive.icon] if det.exclusive else []
+    for s in det.skills:
+        names += [s.icon, *(e.icon for e in s.effects)]
+    return list(dict.fromkeys(n for n in names if n))
 
 
 def _devotion(raw) -> Devotion | None:
@@ -145,6 +154,6 @@ def convert_detail(code: str, raw: dict, source_updated: str = "") -> tuple[Hero
         code=code, slug=raw.get("code", ""), subtitle=(raw.get("subtitle") or "").replace("\n", ""),
         release_date=raw.get("releaseDate") or "", self_devotion=_devotion(raw.get("selfDevotion")),
         devotion=_devotion(raw.get("devotion")), devotion_slot="".join(sorted(str(raw.get("devotionSlot") or ""))),
-        skills=skills, exclusive=exclusive, source_updated=source_updated,
+        skills=skills, exclusive=exclusive, source_updated=source_updated, icon_urls=list(dict.fromkeys(icons)),
     )
-    return detail, list(dict.fromkeys(icons))
+    return detail, detail.icon_urls
