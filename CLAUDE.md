@@ -16,8 +16,9 @@
 - 用户审核通过后：
   1. ROADMAP 改为「已通过」，在审核记录里补上用户意见。
   2. 更新 `docs/HANDOFF.md`。
-  3. 给出下一会话的启动提示词。由用户开新会话继续。
-- 不要自行 git commit / push，除非用户要求。
+  3. 提交，推一个功能分支、开 PR（用户意见 2026-12-08：每个模块审核完后提 PR；这一步不用再问）。PR 由用户在 GitHub 上合并，之后把 `origin/main` 合进本地 main、删掉本地分支。
+  4. 给出下一会话的启动提示词。由用户开新会话继续。
+- 除了上面审核通过后的提交和 PR，不要自行 git commit / push，除非用户要求。
 
 ## 关键约定
 - 基准坐标系 **1600×900**（`e7helper/core/geometry.py`）。模板、坐标、区域一律按基准记录，运行时由 `Scaler` 换算。
@@ -60,7 +61,7 @@ pnpm typecheck
 cd engine && python -m uv run --group build python packaging/build.py   # 冻结引擎 + 冒烟测试（加 --no-rta = 不带 RTA 的正式版）
 cd app && pnpm bundle                                                    # NSIS 安装包（带上冻结引擎）
 ```
-- 发布分两种（0.3.0 起）：正式版不带 RTA（`--no-rta`），测试版带 RTA（GitHub 上标预发布）；两种都是面向玩家的打包版，GUI 按引擎 `/api/status` 的 `features.rta` 显示 RTA 页面。仓库在 GitHub `Jiyan-Chen/e7helper-neo`（公开）。推送方式：main 和版本标签可以直接推；其他改动也可以走 PR，推一个功能分支、开 PR，在 GitHub 上合并后把 `origin/main` 合进本地 main、删掉本地分支（远程分支合并后会自动删除）。推送和开 PR 都要先经用户同意。
+- 发布分两种（0.3.0 起）：正式版不带 RTA（`--no-rta`），测试版带 RTA（GitHub 上标预发布）；两种都是面向玩家的打包版，GUI 按引擎 `/api/status` 的 `features.rta` 显示 RTA 页面。仓库在 GitHub `Jiyan-Chen/e7helper-neo`（公开）。推送方式：main 和版本标签可以直接推；其他改动也可以走 PR，推一个功能分支、开 PR，在 GitHub 上合并后把 `origin/main` 合进本地 main、删掉本地分支（远程分支合并后会自动删除）。推送和开 PR 都要先经用户同意（例外：任务块审核通过后的 PR，见「工作流」）。
 - 用 `python -m uv pip install` 装包时一定要加 `--python .venv/Scripts/python.exe`：经 `python -m uv` 调用时默认装进全局 Python。
 
 ## 本机环境（开发者）
