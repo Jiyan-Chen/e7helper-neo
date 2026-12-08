@@ -345,6 +345,9 @@ def update_heroes(target: Path, current: HeroFile | None, *, fetch: Fetch | None
     fribbels = {h.code for h in heroes}
     if cards:
         heroes += _wiki_only(cards, fribbels, fetch)
+        # 以前从 e7.wiki 补上的新英雄，这次没被收进来（卡片缺了 / face_id 不对 / 详情下载失败）：原样留着
+        got = {h.code for h in heroes}
+        heroes += [h for c, h in old.items() if c not in got and h.source == "wiki"]
     elif old:
         # e7.wiki 没连上：沿用现有的中文名和昵称，别因为这次缺数据把它们改回 Fribbels 的；
         # 以前从 e7.wiki 补上的新英雄（Fribbels 还没有）也留着
