@@ -1108,7 +1108,11 @@ def rta_export(
             "test_metrics_from": src.name if test_metrics else None,
             "test_metrics": _export_metrics(test_metrics) if test_metrics else None}
     out = out or bundled_dir()
-    check = export.write_bundle(model, vocab, ckpt, out, states=states, check_inputs=(x["heroes"], x["ctx"]), info=info)
+    try:
+        check = export.write_bundle(model, vocab, ckpt, out, states=states, check_inputs=(x["heroes"], x["ctx"]), info=info)
+    except (ValueError, RuntimeError) as e:  # 缺校准参数 / onnxruntime 和 torch 误差超限：目录里的旧文件没动
+        _fail(str(e))
+        raise typer.Exit(2)
     sizes = {p.name: p.stat().st_size for p in out.iterdir() if p.is_file()}
     console.print(f"导出到 {out}：{', '.join(f'{k} {v / 1e6:.2f} MB' for k, v in sizes.items())}")
     console.print(f"onnxruntime vs torch（{check['n']} 场 × 17 个位置）：胜率 logit 最大差 {check['win_logit']:.2e}，"
