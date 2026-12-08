@@ -6,6 +6,11 @@
   极端。`greedy` 是对照组：B14b 那种不筛候选的一层贪心。
 - `follow_check`：用切分模型（没见过测试期）当推荐器，看真实对局里实际选的正好在推荐前 8 名里的那一方，
   「实际胜率 − 选之前的模型胜率」是不是不低于没选推荐的那一方（推荐有没有钻模型的空子）。
+- `ban_check`（B14i2）：用切分模型当推荐器，真实对局选完 10 手时两方各一个样本：后禁推荐里「对方会禁我方哪名」
+  （`their_likely`，有后禁头时按它）第一名是不是实际被禁的那名、实际那名的概率；同一批样本上只用整体后禁率的对照。
+- `near_check`（B14i2，2026-11-13 原型 `near.py`）：自对弈最终上场的 4 打 4，在快照（正式赛季）里找「我方 4 人中至少 a 人、
+  对方 4 人中至少 b 人」的真实对局，比真实胜率和搜索说的；再按搜索说的胜率分档看高胜率段；测试期的那些另给切分模型对它们
+  的预测（分清是模型对真实对局就高估，还是搜索挑阵容挑出来的高估）。
 
 B14g2：胜率一律和搜索同一口径（`Advisor.win`：按先动概率混合；快照的段位是赛后的，只影响先动概率）。
 """
@@ -19,7 +24,7 @@ import numpy as np
 
 from . import encode, rules, sim
 from .dataset import Dataset
-from .search import Advisor, other
+from .search import Advisor, ban_dist, other
 
 TURN_STARTS = [n for n in range(encode.N_PICKS) if n == 0 or rules.mover(n) != rules.mover(n - 1)]  # 0 1 3 5 7 9
 Progress = Callable[[str, int, int], None] | None
@@ -209,3 +214,162 @@ def follow_check(adv: Advisor, ds: Dataset, rows: np.ndarray, budget: float, pro
         return out
 
     return {**{k: stat(v) for k, v in groups.items()}, "budget": budget}
+
+
+def ban_check(adv: Advisor, ds: Dataset, rows: np.ndarray, progress: Progress = None) -> dict:
+    """adv 应该用切分模型（没见过测试期）。rows 里每场选完 10 手的局面，两方各问一次后禁推荐：对方会禁我方哪名的分布
+    （`their_likely`）对实际被禁的那名：第一名命中、log loss、实际那名的平均概率；同一批样本只用整体后禁率（没有后禁头时
+    的做法）的对照。"""
+    vocab = adv.model.vocab
+    recs: list[tuple[int, np.ndarray, np.ndarray, bool]] = []
+    for i, row in enumerate(rows):
+        st = ds.state(int(row), encode.N_PICKS)
+        actual = ds.state(int(row)).banned
+        for side in rules.SIDES:
+            want = actual.get(side)
+            ban = adv.advise(st, side)["ban"]
+            codes = [x["code"] for x in ban["their_likely"]]
+            if not want or codes.count(want) != 1:  # 没有后禁记录、或被禁的不在可禁的 4 名里
+                continue
+            q = np.array([x["prob"] for x in ban["their_likely"]])
+            rates = adv.ban_rates[[vocab.hero(c) for c in codes]][None]
+            recs.append((codes.index(want), q, ban_dist(None, rates, adv.cfg)[0], ban.get("likely_from") == "head"))
+        if progress:
+            progress("后禁预测命中（切分模型）", i + 1, len(rows))
+
+    def stat(k: int) -> dict:
+        if not recs:
+            return {"n": 0}
+        t = np.array([r[0] for r in recs])
+        q = np.stack([r[k] for r in recs])
+        p = np.clip(q[np.arange(len(t)), t], 1e-12, None)
+        return {"n": int(len(t)), "top1": float((q.argmax(axis=1) == t).mean()), "ll": float(-np.log(p).mean()),
+                "p_true": float(p.mean())}
+
+    return {"matches": int(len(rows)), "from_head": float(np.mean([r[3] for r in recs])) if recs else 0.0,
+            "likely": stat(1), "rates_only": stat(2)}
+
+
+NEAR_LEVELS = [(4, 3), (4, 2), (3, 3), (3, 2), (2, 2)]  # 我方上场 4 人中至少几人、对方 4 人中至少几人
+NEAR_PRED = 3  # 我方至少中这么多人的档才给切分模型的预测（2 对 2 太多）
+CLAIM_BINS = [0.0, 0.7, 0.8, 0.85, 0.9, 1.01]  # 按搜索说的最终胜率分档
+NEAR_BATCH = 4096  # 测试期近邻交给 Advisor.win 时一批多少场（模型会留下整批的选人输出，别一次全送）
+
+
+class _Active:
+    """真实对局每一方上场的英雄（5 名去掉被禁的那名）的倒排：英雄 → 行。"""
+
+    def __init__(self, ds: Dataset, rows: np.ndarray):
+        tok = ds.tokens[rows]
+        self.n = len(rows)
+        self.cid = {c: i for i, c in enumerate(ds.codes)}
+        self.inv: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        for side in rules.SIDES:
+            picks = tok[:, [encode.PICK_POS + j for j in encode.SIDE_PICKS[side]]]
+            act = np.where(picks != tok[:, encode.BAN_POS[side]][:, None], picks, -1)
+            r, c = np.nonzero(act >= 0)
+            h = act[r, c]
+            o = np.argsort(h, kind="stable")
+            self.inv[side] = (r[o], np.searchsorted(h[o], np.arange(len(ds.codes) + 1)))
+
+    def overlap(self, heroes: list[str], side: str) -> np.ndarray:
+        """每场真实对局 side 这一方上场的英雄里有几名在 heroes 里 [n]。"""
+        rows, start = self.inv[side]
+        ids = [self.cid[c] for c in heroes if c in self.cid]
+        if not ids:
+            return np.zeros(self.n, dtype=np.int64)
+        return np.bincount(np.concatenate([rows[start[i]:start[i + 1]] for i in ids]), minlength=self.n)
+
+
+def near_check(ds: Dataset, lineups: list[dict], adv: Advisor | None = None, progress: Progress = None) -> dict:
+    """lineups = 自对弈每局的 {side, final, lineup}（`selfplay` 的 `lineups`）。每档：真实对局数、真实胜率（我方阵容那一方）
+    ± 1.96 标准误、同一批按场数加权的「搜索说的」、有相近对局的局数；按搜索说的分档的同样几项；adv（应该是切分模型）给了时，
+    相近对局里测试期的那些另给真实胜率和 adv 对它们的预测（和搜索同一口径，`Advisor.win`）。
+    同一场真实对局可能被好几局自对弈（或两种朝向）命中：胜率按命中次数算，标准误按真实对局聚类（`distinct` = 不同的真实
+    对局数），重复命中不会让区间变窄。"""
+    official = np.flatnonzero(ds.extra == 0)
+    idx = _Active(ds, official)
+    y = ds.first_wins[official].astype(np.float64)
+    is_test = np.isin(official, ds.split()["test"])
+    bins = list(zip(CLAIM_BINS[:-1], CLAIM_BINS[1:]))
+    # 每档逐次命中记下：真实对局的行号、我方阵容那一方赢没赢、落在哪个分档、是不是测试期、朝向
+    agg = {lv: {"row": [], "won": [], "bin": [], "test": [], "side": [], "claim": 0.0, "bin_claim": [0.0] * len(bins),
+                "games": 0, "bin_games": [0] * len(bins)} for lv in NEAR_LEVELS}
+    for gi, g in enumerate(lineups):
+        side, claim, lu = g["side"], float(g["final"]), g["lineup"]
+        foe = other(side)
+        ours = [c for c in lu["picks"][side] if c != lu["banned"].get(side)]
+        theirs = [c for c in lu["picks"][foe] if c != lu["banned"].get(foe)]
+        b = next(k for k, (lo, hi) in enumerate(bins) if lo <= claim < hi)
+        hits = {lv: 0 for lv in NEAR_LEVELS}
+        for as_side in rules.SIDES:  # 真实对局里我方这个阵容在先手方 / 后手方
+            o, t = idx.overlap(ours, as_side), idx.overlap(theirs, other(as_side))
+            for lv in NEAR_LEVELS:
+                m = np.flatnonzero((o >= lv[0]) & (t >= lv[1]))
+                if not len(m):
+                    continue
+                a = agg[lv]
+                a["row"].append(official[m].astype(np.int32))  # 逐次命中记下来（类型尽量小：2 对 2 一百局约 150 万次）
+                a["won"].append((y[m] if as_side == "F" else 1.0 - y[m]).astype(np.int8))
+                a["bin"].append(np.full(len(m), b, dtype=np.int8))
+                a["test"].append(is_test[m])
+                a["side"].append(np.full(len(m), as_side == "F"))
+                a["claim"] += claim * len(m)
+                a["bin_claim"][b] += claim * len(m)
+                hits[lv] += len(m)
+        for lv in NEAR_LEVELS:
+            agg[lv]["games"] += int(hits[lv] > 0)
+            if hits[lv]:
+                agg[lv]["bin_games"][b] += 1
+        if progress:
+            progress("近邻核对", gi + 1, len(lineups))
+    cat = {}
+    for lv, a in agg.items():
+        cat[lv] = {k: (np.concatenate(a[k]) if a[k] else np.zeros(0, dtype=np.int8)) for k in ("row", "won", "bin", "test", "side")}
+        for k in ("row", "won", "bin", "test", "side"):
+            a[k] = None  # 拼好就放掉分段的那份
+    first: dict[int, float] = {}  # 测试期近邻的行号 → adv 说的先手方胜率
+    if adv is not None:
+        rows = sorted({int(r) for lv in NEAR_LEVELS if lv[0] >= NEAR_PRED
+                       for r in cat[lv]["row"][cat[lv]["test"].astype(bool)]})
+        for s in range(0, len(rows), NEAR_BATCH):
+            chunk = rows[s:s + NEAR_BATCH]
+            first.update(zip(chunk, adv.win([ds.state(r) for r in chunk]).tolist()))
+
+    def rate(row: np.ndarray, won: np.ndarray) -> dict:
+        """真实胜率 ± 1.96 标准误，标准误按真实对局聚类（同一场的几次命中算一组）。"""
+        n = len(won)
+        if not n:
+            return {"n": 0}
+        won = won.astype(np.float64)
+        p = float(won.mean())
+        _, inv = np.unique(row, return_inverse=True)
+        dev = np.bincount(inv, weights=won - p)
+        return {"n": n, "real": p, "ci": 1.96 * float(np.sqrt((dev ** 2).sum())) / n, "distinct": int(len(dev))}
+
+    def test_rate(c: dict, sel: np.ndarray) -> dict:
+        sel = sel & c["test"].astype(bool)
+        out = rate(c["row"][sel], c["won"][sel])
+        if out["n"]:
+            p = np.array([first[int(r)] for r in c["row"][sel]]) if first else None
+            out["pred"] = None if p is None else float(np.where(c["side"][sel], p, 1.0 - p).mean())
+        return out
+
+    out = {"games": len(lineups), "claim_mean": float(np.mean([g["final"] for g in lineups])) if lineups else None,
+           "levels": []}
+    for lv, a in agg.items():
+        c = cat[lv]
+        n = len(c["won"])
+        item = {"mine": lv[0], "theirs": lv[1], **rate(c["row"], c["won"]), "games_with": a["games"],
+                "claim": a["claim"] / n if n else None, "by_claim": []}
+        for k, (lo, hi) in enumerate(bins):
+            sel = c["bin"] == k
+            nb = int(sel.sum())
+            item["by_claim"].append({"from": lo, "to": min(hi, 1.0), "games": a["bin_games"][k],
+                                     **rate(c["row"][sel], c["won"][sel]), "claim": a["bin_claim"][k] / nb if nb else None})
+        if lv[0] >= NEAR_PRED:
+            item["test"] = test_rate(c, np.ones(n, dtype=bool))
+            for k, cb in enumerate(item["by_claim"]):  # 同一档里测试期的那些：真实 vs 切分模型对它们的预测
+                cb["test"] = test_rate(c, c["bin"] == k)
+        out["levels"].append(item)
+    return out

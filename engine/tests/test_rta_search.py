@@ -248,6 +248,98 @@ def test_ban_rates_weight_the_expectation():
     out = advisor(postban={hot: [900, 1000]} | {c: [100, 1000] for c in f_picks[1:]}).advise(state(picks), "F")
     likely = {x["code"]: x["prob"] for x in out["ban"]["their_likely"]}
     assert likely[hot] == pytest.approx(0.9 / (0.9 + 0.1 * 3))
+    assert out["ban"]["likely_from"] == "rates"  # 假模型没有后禁头：照旧按整体后禁率
+
+
+# —— B14i2：后禁头 ——
+def test_ban_dist():
+    cfg = search.SearchConfig()
+    rates = np.array([[0.4, 0.2, 0.1, 0.1]])
+    assert search.ban_dist(None, rates, cfg) == pytest.approx(np.array([[0.5, 0.25, 0.125, 0.125]]))
+    z = np.array([[2.0, 0.0, 0.0, -1.0]])
+    soft = np.exp(z) / np.exp(z).sum()
+    assert search.ban_dist(z, rates, cfg) == pytest.approx(soft)  # 默认：后禁头原样
+    t = search.ban_dist(z, rates, search.SearchConfig(ban_temp=2.0))
+    assert t == pytest.approx(np.exp(z / 2) / np.exp(z / 2).sum())
+    m = search.ban_dist(z, rates, search.SearchConfig(ban_mix=0.25))
+    assert m == pytest.approx(0.75 * soft + 0.25 * np.array([[0.5, 0.25, 0.125, 0.125]]))
+    f = search.ban_dist(np.array([[20.0, 0.0, 0.0, 0.0]]), rates, search.SearchConfig(ban_floor=0.05))
+    assert f.min() > 0.04 and f.sum() == pytest.approx(1.0)
+
+
+def _ban_state():
+    picks = CODES[:10]
+    f_picks = [c for k, c in enumerate(picks) if rules.PICK_ORDER[k] == "F"]
+    return picks, f_picks, [f_picks[j] for j in (0, 1, 3, 4)]  # 先手方可禁的 4 名（第 3 手是保护位）
+
+
+def test_ban_head_weights_the_expectation():
+    picks, f_picks, cols = _ban_state()
+    head = {cols[0]: 2.0, cols[1]: 0.0, cols[2]: -1.0, cols[3]: 0.5}
+    model = FakeModel(STRENGTH, POP, ban=head)
+    # 整体后禁率故意和后禁头反过来：用了后禁头就该和它对上
+    out = advisor(model, postban={c: [100 * (i + 1), 1000] for i, c in enumerate(cols)}).advise(state(picks), "F")
+    b = out["ban"]
+    assert b["likely_from"] == "head" and [x["code"] for x in b["their_likely"]] == cols == b["cols"]
+    z = np.array([head[c] for c in cols])
+    q = np.exp(z) / np.exp(z).sum()
+    assert [x["prob"] for x in b["their_likely"]] == pytest.approx(q)
+    m = np.array(b["matrix"])
+    for i, row in enumerate(b["row_stats"]):  # 每行预期 = 4 格按后禁头的分布加权
+        assert row["win"] == pytest.approx(float(m[i] @ q))
+        assert row["score"] == pytest.approx(0.5 * row["worst"] + 0.5 * row["win"])
+    assert advisor(model).info()["model"]["ban_head"] and not advisor().info()["model"]["ban_head"]
+
+
+def test_ban_head_is_read_per_lineup():
+    # 后禁头按阵容预测：同一名英雄换了队友，被禁的可能性跟着变（假模型的 logit 按英雄，换掉的那名 logit 不同）
+    picks, f_picks, cols = _ban_state()
+    model = FakeModel(STRENGTH, POP, ban={cols[0]: 1.0, "c20": 3.0})
+    adv = advisor(model)
+    p1 = {x["code"]: x["prob"] for x in adv.advise(state(picks), "F")["ban"]["their_likely"]}
+    swapped = [("c20" if c == cols[1] else c) for c in picks]
+    p2 = {x["code"]: x["prob"] for x in adv.advise(state(swapped), "F")["ban"]["their_likely"]}
+    assert p2["c20"] > p1[cols[1]] and p2[cols[0]] < p1[cols[0]]
+
+
+def test_second_model_uses_its_own_ban_head():
+    picks, f_picks, cols = _ban_state()
+    main = FakeModel(STRENGTH, POP, ban={cols[0]: 3.0})
+    second = FakeModel(STRENGTH, POP, ban={cols[3]: 3.0})
+    b = advisor(main, second).advise(state(picks), "F")["ban"]
+    m2 = np.array(b["second"]["matrix"])
+    z2 = np.array([3.0 if c == cols[3] else 0.0 for c in cols])
+    q2 = np.exp(z2) / np.exp(z2).sum()
+    for i, row in enumerate(b["row_stats"]):
+        assert row["second"]["win"] == pytest.approx(float(m2[i] @ q2))
+    old = advisor(main, FakeModel(STRENGTH, POP)).advise(state(picks), "F")["ban"]  # 第二个模型是旧格式：按后禁率
+    m2 = np.array(old["second"]["matrix"])
+    assert old["row_stats"][0]["second"]["win"] == pytest.approx(float(m2[0].mean()))  # 假数据没有后禁率 = 平均
+
+
+def test_second_vocab_must_be_inside_main():
+    """局面按主模型编号拼、再换成第二个模型的：第二个模型词表里有主模型没有的英雄时，那名英雄在它那里会变成 UNK，胜率头和
+    后禁头都会算错，所以构造时明确报错（B14i2 评审）。子集（切分训练的正常情况）照常；第二个模型少几名也没关系。"""
+    extra = STRENGTH | {"c_only_second": 0.5}
+    with pytest.raises(ValueError, match="c_only_second"):
+        advisor(FakeModel(STRENGTH, POP), FakeModel(extra, {c: 0.0 for c in extra}))
+    fewer = dict(list(STRENGTH.items())[:-3])
+    assert advisor(FakeModel(STRENGTH, POP), FakeModel(fewer, {c: 0.0 for c in fewer})).second is not None
+
+
+def test_leaf_values_use_the_ban_head():
+    # 搜到选秀结束时叶子 = 后禁博弈的值，也按后禁头：选第 10 手的推荐值 = 选完以后问后禁推荐的最好一行的分数
+    picks, _, _ = _ban_state()
+    model = FakeModel(STRENGTH, POP, ban={picks[1]: 2.0, picks[9]: -2.0})  # 后手方可禁的第 1 / 4 名
+    adv = advisor(model)
+    st9 = state(picks[:9])
+    s = search._Search(adv, adv.cfg, st9, "S", None, 5.0)
+    fills = np.array([[adv.model.vocab.hero(picks[9])]])
+    v = s.values(s.main, fills, pick=False)
+    b = adv.advise(state(picks), "S")["ban"]
+    q = {x["code"]: x["prob"] for x in b["their_likely"]}
+    assert b["likely_from"] == "head" and q[picks[1]] > q[picks[2]] > q[picks[9]]
+    assert float(v.value[0]) == pytest.approx(max(r["score"] for r in b["row_stats"]))
 
 
 def test_done_state():

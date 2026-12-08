@@ -1420,7 +1420,8 @@ def _print_advice(out: dict, db) -> None:
             t.add_row(("★ " if code == b["recommend"] else "") + nm(code), *[cell(i, j) for j in range(len(b["cols"]))], pct(s["worst"]),
                       pct(s["win"]), pct(s["score"]), f"{s['second']['spread']:+.1%}" if s.get("second") else "—")
         console.print(t)
-        console.print("对方可能禁（按后禁率）：" + "、".join(f"{nm(x['code'])} {x['prob']:.0%}" for x in b["their_likely"]))
+        how = "后禁头" if b.get("likely_from") == "head" else "后禁率"
+        console.print(f"对方可能禁（按{how}）：" + "、".join(f"{nm(x['code'])} {x['prob']:.0%}" for x in b["their_likely"]))
         nash = b["nash"]
         mix = lambda codes, ps: "、".join(f"{nm(c)} {p:.0%}" for c, p in zip(codes, ps) if p > 0.005)  # noqa: E731
         console.print(f"[dim]均衡混合策略：我方 {mix(b['rows'], nash['mine'])}；对方 {mix(b['cols'], nash['theirs'])}；"
@@ -1715,12 +1716,15 @@ def rta_audit(
     follow: Annotated[int, typer.Option("--follow", help="跟着推荐：多少场真实对局（用切分模型）")] = 200,
     budget: Annotated[float, typer.Option("--budget", help="advise 的预算（秒）")] = 5.0,
     follow_budget: Annotated[float, typer.Option("--follow-budget", help="跟着推荐那项的预算（秒）")] = 1.0,
-    parts: Annotated[str, typer.Option("--parts", help="跑哪几项：rare,selfplay,follow")] = "rare,selfplay,follow",
+    bans: Annotated[int, typer.Option("--ban", help="后禁预测命中：多少场真实对局（每场两个样本，用切分模型）")] = 1000,
+    lineups: Annotated[Optional[Path], typer.Option("--lineups", help="近邻核对用这个 audit 结果里自对弈的阵容（不跑 selfplay 时必须给）")] = None,
+    parts: Annotated[str, typer.Option("--parts", help="跑哪几项：rare,selfplay,follow,ban,near")] = "rare,selfplay,follow,ban,near",
     seed: Annotated[int, typer.Option("--seed", help="随机种子")] = 0,
     out: Annotated[Optional[Path], typer.Option("--out", "-o", help="结果 JSON，默认 F:\\e7helper-data\\rta\\audit\\<时间>.json")] = None,
     dataset: DatasetOpt = None,
 ) -> None:
-    """选秀推荐的验收统计（B14c，开发用，要训练快照）：冷门比例、用时、自对弈会不会推到极端、跟着推荐的实际胜率。"""
+    """选秀推荐的验收统计（B14c，开发用，要训练快照）：冷门比例、用时、自对弈会不会推到极端、跟着推荐的实际胜率；
+    B14i2 加后禁预测命中、自对弈阵容的近邻核对（新加的两项另用随机数，前三项抽的对局和以前一样）。"""
     from rich.progress import BarColumn, Progress, TextColumn, TimeRemainingColumn
 
     from e7helper.core.data import heroes as hero_db
@@ -1732,7 +1736,19 @@ def rta_audit(
     adv = _rta_advisor()
     rows = audit.test_rows(ds, max(matches, games, follow), np.random.default_rng(seed))
     want = {p.strip() for p in parts.split(",")}
+    if "near" in want and "selfplay" not in want and lineups is None:
+        _fail("近邻核对要自对弈的阵容：一起跑 selfplay，或用 --lineups 给一份 audit 结果")
+        raise typer.Exit(2)
     results: dict = {"dataset": ds.meta.get("until"), "seed": seed}
+    split_adv = None
+
+    def split_advisor() -> search.Advisor:  # 切分模型（没见过测试期）当推荐器
+        nonlocal split_adv
+        if split_adv is None:
+            split = rmodel.load(rmodel.bundled_dir() / search.SECOND_DIR)
+            split_adv = search.Advisor(split, adv.priors, speed_table=adv.speed)
+        return split_adv
+
     with Progress(TextColumn("[bold]{task.description}"), BarColumn(), TextColumn("{task.completed}/{task.total}"),
                   TimeRemainingColumn(), console=console) as bar:
         tasks: dict = {}
@@ -1747,9 +1763,18 @@ def rta_audit(
         if "selfplay" in want:
             results["selfplay"] = audit.selfplay(adv, ds, rows[:games], seed, progress)
         if "follow" in want:
-            split = rmodel.load(rmodel.bundled_dir() / search.SECOND_DIR)
-            results["follow"] = audit.follow_check(search.Advisor(split, adv.priors, speed_table=adv.speed), ds, rows[:follow],
-                                                   follow_budget, progress)
+            results["follow"] = audit.follow_check(split_advisor(), ds, rows[:follow], follow_budget, progress)
+        if "ban" in want:
+            ban_rows = audit.test_rows(ds, bans, np.random.default_rng(seed + 1))
+            results["ban"] = audit.ban_check(split_advisor(), ds, ban_rows, progress)
+        if "near" in want:
+            if "selfplay" in results:
+                games_ = results["selfplay"]["advise"]["lineups"]
+                results["near_from"] = "selfplay"
+            else:
+                games_ = json.loads(lineups.read_text(encoding="utf-8"))["selfplay"]["advise"]["lineups"]
+                results["near_from"] = str(lineups)
+            results["near"] = audit.near_check(ds, games_, split_advisor(), progress)
     path = out or Path(r"F:\e7helper-data\rta\audit") / f"{time.strftime('%Y%m%d-%H%M%S')}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(results, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -1793,6 +1818,32 @@ def rta_audit(
             adv_txt = f"，推荐给的提升 {v['advised_gain']:+.3f}（兑现 {v['realized_advised']:.2f}）" if "advised_gain" in v else ""
             console.print(f"  {label} {v['n']} 手：实际 {v['real_gain']:+.3f}（±{1.96 * v['se']:.3f}），模型原始 {v['model_gain']:+.3f}"
                           f"（兑现 {v['realized']:.2f}）{adv_txt}")
+    b = results.get("ban")
+    if b and b["likely"].get("n"):
+        v, base = b["likely"], b["rates_only"]
+        src = "后禁头" if b["from_head"] > 0.5 else "整体后禁率"
+        console.print(f"后禁预测（切分模型，{v['n']} 个样本，按{src}）：第一名命中 {v['top1']:.1%} {ok(v['top1'] >= 0.55)}、"
+                      f"log loss {v['ll']:.4f}；对照只用整体后禁率 {base['top1']:.1%} / {base['ll']:.4f}")
+    nr = results.get("near")
+    if nr:
+        console.print(f"近邻核对（自对弈 {nr['games']} 局，搜索说的最终胜率平均 {nr['claim_mean']:.1%}；真实对局只用正式赛季；"
+                      "同一场被几局命中按几场算，± 按真实对局聚类）：")
+        for lv in nr["levels"]:
+            if not lv.get("n"):
+                console.print(f"  我方 ≥ {lv['mine']} 人 / 对方 ≥ {lv['theirs']} 人：没有相近的真实对局")
+                continue
+            t = lv.get("test")
+            t_txt = (f"；测试期 {t['n']} 场 真实 {t['real']:.1%}、切分模型说 {t['pred']:.1%}"
+                     if t and t.get("n") and t.get("pred") is not None else "")
+            console.print(f"  我方 ≥ {lv['mine']} 人 / 对方 ≥ {lv['theirs']} 人：{lv['n']} 场（去重 {lv['distinct']} 场，"
+                          f"{lv['games_with']} 局有）真实 {lv['real']:.1%} ±{lv['ci']:.1%}，搜索说的 {lv['claim']:.1%}{t_txt}")
+            def bucket(c: dict) -> str:
+                t = c.get("test") or {}
+                tt = (f"（测试期 {t['n']} 场 实 {t['real']:.1%} 模型 {t['pred']:.1%}）"
+                      if t.get("n") and t.get("pred") is not None else "")
+                return f"{c['from']:.0%}–{c['to']:.0%} {c['games']} 局 {c['n']} 场 说 {c['claim']:.1%} 实 {c['real']:.1%}{tt}"
+
+            console.print("    按搜索说的分档：" + "、".join(bucket(c) for c in lv["by_claim"] if c.get("n")))
     console.print(f"[dim]结果写入 {path}[/]")
 
 

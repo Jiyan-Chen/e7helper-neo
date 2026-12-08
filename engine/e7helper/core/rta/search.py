@@ -22,7 +22,9 @@ adv.preban("F", grades=("legend", "emperor"))    # 预禁推荐（先后手不�
    加权）+ ½ 最坏。第 3 层只给前 8 个候选算：回应取先验前 10 个 + 最坏的 2 个，我方再回应取先验前 12 名。
 4. 两手回合按对评估：游戏里先后无所谓的回合，我方两个顺序取平均（抵掉模型对顺序的噪声）；含保护位的回合两个
    顺序都算、取对这一方好的那个（并给出哪名放保护位）；对手的普通两手回合只算先验高的在前的那个顺序。
-5. 搜到选秀结束时叶子用后禁博弈的值：4 × 4 矩阵每行 ½ 最坏 + ½ 预期（对方按数据里的后禁率），取最好的一行。
+5. 搜到选秀结束时叶子用后禁博弈的值：4 × 4 矩阵每行 ½ 最坏 + ½ 预期，取最好的一行。预期里「对方会禁我方哪名」
+   B14i2 起用模型的后禁头（按这个阵容预测，`ban_dist`；每个模型用自己的），没有后禁头的旧模型用数据里每名英雄的
+   整体后禁率。
 6. 有截止时间：第 2 / 3 层按候选的名次一个个算，到时间就停；没算到的候选按浅一层的结果排在后面。
 第二个模型（切分训练的，没见过最后 14 天）只给最后列出的推荐重算第 2 层，两个模型的差当不确定性。
 
@@ -93,10 +95,43 @@ class SearchConfig:
     preban_worst: int = 10  # 最坏：对手最常见的这么多组里最差的
     batch: int = 256  # 一次送进 onnxruntime 的局面数（64–256 每个局面最快）
     cache: int = 64
+    # B14i2：对方禁我方哪名 = softmax(后禁头 logit / ban_temp) 和整体后禁率按 ban_mix 混合，每名至少 ban_floor 再归一
+    # （`tools/rta_ban_mix.py` 在切分模型的测试段上按 log loss 量的，重训后重新量）
+    ban_temp: float = 1.0
+    ban_mix: float = 0.0
+    ban_floor: float = 0.0
 
 
 def other(side: str) -> str:
     return "S" if side == "F" else "F"
+
+
+def ban_rate_table(vocab: encode.Vocab, priors: rpriors.Priors) -> np.ndarray:
+    """每名英雄（按词表编号）的整体后禁率 [V]：数据太少的用平均后禁率，每名至少 1%（B14c）。"""
+    rates = np.full(vocab.size, priors.mean_ban_rate())
+    for i in range(encode.FIRST_HERO, vocab.size):
+        rate = priors.ban_rate(vocab.code(i))
+        if rate is not None:
+            rates[i] = max(rate, 0.01)
+    return rates
+
+
+def ban_dist(z: np.ndarray | None, rates: np.ndarray, cfg: SearchConfig) -> np.ndarray:
+    """对方禁我方可禁的 4 名（保护位除外）的概率 [B, 4]（B14i2）。z = 后禁头在这 4 手上的 logit [B, 4]（没有后禁头的
+    模型 = None：只按整体后禁率），rates = 这 4 名的整体后禁率 [B, 4]。有后禁头时 softmax(z / ban_temp)，和整体后禁率按
+    ban_mix 混合，每名至少 ban_floor 再归一。"""
+    r = np.asarray(rates, dtype=np.float64)
+    r = r / r.sum(axis=1, keepdims=True)
+    if z is None:
+        return r
+    z = np.asarray(z, dtype=np.float64) / cfg.ban_temp
+    z = z - z.max(axis=1, keepdims=True)
+    e = np.exp(z)
+    q = (1.0 - cfg.ban_mix) * e / e.sum(axis=1, keepdims=True) + cfg.ban_mix * r
+    if cfg.ban_floor > 0:
+        q = np.maximum(q, cfg.ban_floor)
+        q = q / q.sum(axis=1, keepdims=True)
+    return q
 
 
 def protected_index(n: int, k: int) -> int | None:
@@ -217,6 +252,7 @@ class _Fwd(NamedTuple):
     probs: np.ndarray | None  # [B, V] 下一手的分布
     split: np.ndarray  # [B, S, 2] 先手方先动时 / 后手方先动时 先手方赢的概率
     pi: np.ndarray | None  # [B, S] 混合用的「先手方先动」概率（没有速度表是 None）
+    ban: np.ndarray | None = None  # [B, 10] 后禁头的 logit（整局第几手；要了而且模型有后禁头才有，B14i2）
 
 
 class _Net:
@@ -227,22 +263,31 @@ class _Net:
         self.model = model
         self.clock = clock
         self.first = first
+        self.has_ban = bool(getattr(model, "has_ban", False))  # B14i1 的后禁头（format 3）
         self.ctx = encode.encode_states([state], model.vocab)["ctx"][0]
         self.lut = None
         if model.vocab is not main_vocab:
             self.lut = np.array([i if i < encode.FIRST_HERO else model.vocab.hero(main_vocab.code(i))
                                  for i in range(main_vocab.size)], dtype=np.int64)
 
-    def forward(self, heroes: np.ndarray, win_states: Sequence[int], pick_state: int | None = None) -> _Fwd:
+    def forward(self, heroes: np.ndarray, win_states: Sequence[int], pick_state: int | None = None,
+                ban: bool = False) -> _Fwd:
         """heroes [B, 17]（主模型编号）→ 各局面先手方的胜率 [B, len(win_states)]（混合的）、先动 / 后动两种、
-        混合用的先动概率，局面 pick_state 下一手的分布 [B, V] 或 None。"""
+        混合用的先动概率，局面 pick_state 下一手的分布 [B, V] 或 None；ban=True 且模型有后禁头时带上后禁头的 logit
+        （ONNX 本来每次都算，不多花时间）。"""
         started = time.perf_counter()
         h = heroes if self.lut is None else self.lut[heroes]
         pos = encode.STATE_POS[list(win_states)]
-        wins, picks = [], []
+        want_ban = ban and self.has_ban
+        wins, picks, bans = [], [], []
         for s in range(0, len(h), self.clock.batch):
             chunk = h[s:s + self.clock.batch]
-            w, p = self.model.run(chunk, np.repeat(self.ctx[None], len(chunk), axis=0))
+            ctx = np.repeat(self.ctx[None], len(chunk), axis=0)
+            if want_ban:
+                w, p, b = self.model.run(chunk, ctx, ban=True)
+                bans.append(b)
+            else:
+                w, p = self.model.run(chunk, ctx)
             wins.append(w[:, pos])
             if pick_state is not None:
                 picks.append(p[:, encode.STATE_POS[pick_state]].astype(np.float64))
@@ -267,7 +312,8 @@ class _Net:
             e = np.exp(logits)
             probs = e / e.sum(axis=1, keepdims=True)
         self.clock.count(len(h), time.perf_counter() - started)
-        return _Fwd(win, probs, heads[..., :2], pi)
+        ban_logits = np.concatenate(bans) if want_ban and bans else None
+        return _Fwd(win, probs, heads[..., :2], pi, ban_logits)
 
 
 @dataclass
@@ -412,19 +458,20 @@ class _Search:
     def ban_values(self, net: _Net, h: np.ndarray) -> dict:
         """选完 10 手的局面 h [B, 17] → 后禁博弈。行 = 我方禁对方哪名，列 = 对方禁我方哪名（保护位除外）。
         `*_split` 是同一个值「我方先动时 / 后动时」两种（最坏取最坏那一格的，预期按同样的权重），`pi` 是每格混合用的
-        我方先动概率。"""
+        我方先动概率。预期里对方禁哪名的分布 q 用这个模型的后禁头（B14i2，`ban_dist`），没有后禁头用整体后禁率。"""
         b = len(h)
         picks = h[:, encode.PICK_POS:encode.PICK_POS + N]
         rows, cols = picks[:, BANNABLE[self.opp]], picks[:, BANNABLE[self.side]]
         hh = np.repeat(h, 16, axis=0)
         hh[:, encode.BAN_POS[self.opp]] = np.repeat(rows, 4, axis=1).ravel()
         hh[:, encode.BAN_POS[self.side]] = np.tile(cols, (1, 4)).ravel()
-        f = net.forward(hh, [N, encode.POSTBAN])
+        f = net.forward(hh, [N, encode.POSTBAN], ban=True)
         raw = self.mine(f.win[::16, 0])  # 后禁前（同一组 16 行一样）
         m = self.mine(f.win[:, 1]).reshape(b, 4, 4)
         ms = self.mine_split(f.split[:, 1]).reshape(b, 4, 4, 2)
-        q = self.ban_rates[cols]
-        q = q / q.sum(axis=1, keepdims=True)
+        # 后禁头读选完 10 手的位置（看不到被禁的两格），同一组 16 行一样，取每组第一行
+        z = None if f.ban is None else f.ban[::16][:, BANNABLE[self.side]]
+        q = ban_dist(z, self.ban_rates[cols], self.cfg)
         a = self.cfg.alpha
         arg = m.argmin(axis=2)
         row_worst = m.min(axis=2)
@@ -438,7 +485,7 @@ class _Search:
         pi = None if f.pi is None else self.mine(f.pi)
         return {"raw": raw, "value": row_score[at, best], "exp": row_exp[at, best], "worst": row_worst[at, best],
                 "matrix": m, "rows": rows, "cols": cols, "q": q, "row_exp": row_exp, "row_worst": row_worst,
-                "row_score": row_score, "best": best,
+                "row_score": row_score, "best": best, "likely_from": "rates" if z is None else "head",
                 "raw_split": self.mine_split(f.split[::16, 0]), "value_split": score_split[at, best],
                 "exp_split": exp_split[at, best], "matrix_split": ms, "row_exp_split": exp_split,
                 "raw_pi": None if pi is None else pi[::16, 0], "matrix_pi": None if pi is None else pi[:, 1].reshape(b, 4, 4)}
@@ -803,7 +850,7 @@ class _Search:
         stats = [{"code": rows[i], "worst": float(d["row_worst"][0, i]), "win": float(d["row_exp"][0, i]),
                   "score": float(d["row_score"][0, i])} for i in range(len(rows))]
         q = d["q"][0]
-        for i, s in enumerate(stats):  # 这一行（对方按后禁率）的「我方先动时 / 后动时」和对应的先动概率
+        for i, s in enumerate(stats):  # 这一行（对方按 their_likely 的分布）的「我方先动时 / 后动时」和对应的先动概率
             pis = d["matrix_pi"]
             self.put_split(s, d["row_exp_split"][0, i], None if pis is None else float(pis[0, i] @ q))
         sec, sec_cur = None, None
@@ -817,6 +864,7 @@ class _Search:
         ms = d["matrix_split"][0]
         ban = {"rows": rows, "cols": cols, "matrix": m.tolist(), "row_stats": stats, "recommend": rows[int(d["best"][0])],
                "their_likely": [{"code": c, "prob": float(p)} for c, p in zip(cols, q)],
+               "likely_from": d["likely_from"],  # B14i2：their_likely 来自后禁头（head）还是整体后禁率（rates）
                "nash": {"mine": x.tolist(), "theirs": y.tolist(), "value": v}, "second": sec,
                # 每格：我方先动时 / 后动时的胜率、混合用的我方先动概率（4 打 4，先动 × 先动时 + 后动 × 后动时 = 这一格）
                "win_first": ms[..., 0].tolist(), "win_second": ms[..., 1].tolist(),
@@ -848,7 +896,7 @@ class _Search:
 
     def put_split(self, item: dict, split: np.ndarray, pi: float | None) -> None:
         """一个值的「我方先动时 / 后动时」两种胜率，和显示的先动概率 pi（选秀中见 `shown_first`；后禁每行 = 这一行 4 格
-        按对方后禁率平均）。pi × 先动时 + (1 − pi) × 后动时 不一定等于主数字（后禁矩阵每格除外）。"""
+        按对方会禁哪名的分布平均）。pi × 先动时 + (1 − pi) × 后动时 不一定等于主数字（后禁矩阵每格除外）。"""
         item["win_first"], item["win_second"] = float(split[0]), float(split[1])
         item["first"] = pi if self.has_first else None
 
@@ -946,6 +994,13 @@ class Advisor:
     def __init__(self, model, priors: rpriors.Priors, second=None, cfg: SearchConfig | None = None,
                  speed_table: speed.SpeedTable | None = None):
         self.model, self.priors, self.second = model, priors, second
+        if second is not None:
+            # 局面统一按主模型的词表编号、再换成第二个模型的（`_Net.lut`）：只在第二个模型词表里的英雄会变成 UNK，
+            # 它的胜率头和后禁头都会算错。切分训练的第二个模型词表天然是子集；不是就明确报错（B14i2 评审）
+            extra = sorted(set(second.vocab.heroes) - set(model.vocab.heroes))
+            if extra:
+                raise ValueError(f"第二个模型的词表里有主模型没有的英雄 {extra[:5]}{' 等' if len(extra) > 5 else ''}"
+                                 f"（共 {len(extra)} 名）：第二个模型要用主模型训练数据的子集训练")
         self.cfg = cfg or SearchConfig()
         self.speed = speed_table
         # 占位（还没选的几手）按数据里每名英雄 / 每一手的被选次数（priors.json；旧文件没有每一手的就只按整体）
@@ -956,13 +1011,10 @@ class Advisor:
         # 补采英雄的实际训练次数影响模型可信度；占位频率仍用上面的正式赛季先验。
         self.training_picks = model.meta.get("training_picks", priors.picks)
         self.counts = np.zeros(vocab.size)
-        self.ban_rates = np.full(vocab.size, priors.mean_ban_rate())
         for i in range(encode.FIRST_HERO, vocab.size):
-            code = vocab.code(i)
-            self.counts[i] = self.training_picks.get(code, 0)
-            rate = priors.ban_rate(code)
-            if rate is not None:
-                self.ban_rates[i] = max(rate, 0.01)
+            self.counts[i] = self.training_picks.get(vocab.code(i), 0)
+        # 整体后禁率：没有后禁头的模型直接用，有后禁头时按 SearchConfig.ban_mix 混一点（B14i2）
+        self.ban_rates = ban_rate_table(vocab, priors)
         self._lock = threading.Lock()
         self._cache: OrderedDict[str, tuple[dict, float]] = OrderedDict()
 
@@ -1037,7 +1089,8 @@ class Advisor:
             meta = getattr(m, "meta", {}) or {}
             tm = ((meta.get("test_metrics") or {}).get("win") or {}).get("all", {}).get("11")
             return {"kind": meta.get("kind"), "run": meta.get("run"), "built": meta.get("built"),
-                    "heroes": len(m.vocab.heroes), "trained_on": meta.get("trained_on"), "test_n11": tm}
+                    "heroes": len(m.vocab.heroes), "trained_on": meta.get("trained_on"), "test_n11": tm,
+                    "ban_head": bool(getattr(m, "has_ban", False))}
 
         # codes：主模型里有的英雄（B14h 用户意见：RTA 助手和英雄池只用这些，别的只在图鉴里看）
         # mix：胜率怎么算（B14g2）：first = 按先动概率混合先动 / 后动两种，unknown = 「不知道谁先动」的头（没有速度表）

@@ -1,6 +1,6 @@
 # HANDOFF
 
-> 新会话从这里读起。上次更新：2026-12-03（**B14j3 已通过**：用户「Accept, pass review」——用 B14i1 的结构加优芬妮 / 赛西莉亚的自由赛季数据重训，**随包模型已换成 format 3（带后禁头）**，速度表、priors 一起换了；自对弈门槛照现状接受。**改动都没提交**。下一块 **B14i2**（搜索接入后禁头，不用再换随包），见「下一块」）
+> 新会话从这里读起。上次更新：2026-12-07（**B14i2 已通过**：用户「通过，高胜率段尾部校准可以不做，预期胜率符合大体表现就行」——搜索里「对方会禁我方哪名」改用后禁头，`rta audit` 加后禁命中 / 近邻核对，新工具 `tools/rta_ban_mix.py`；审核前按多 agent 流程做了 GPT 代码评审。**B14i2 的改动没提交**（B14j3 已提交 `f6677c1`）。**没有排定的下一块**，见「下一块」）
 
 ## 当前进度
 - **B01 骨架 + 模块契约 + MuMu 设备层**：✅ 已通过，记录见 [reviews/B01.md](reviews/B01.md)。
@@ -92,13 +92,20 @@
   - 审核第 1 轮（用户意见）：选秀页英雄网格把优芬妮排到最后 → priors 加 `supplement`（补采英雄的选取率折成整季的量，她排第 3），「修好再合」；用户问茉萝中位是不是算错了（估计 300–310）→ 三种方法核对都是 343–349，没有算错（她先动率 65%，全英雄最高），速度表不改；速度反推里新英雄写死的几处留给 B14j3。
   - 全量 `1220 passed, 9 skipped`（审核第 1 轮改完后），前端 60 项。
 - **B14i1 RTA：后禁头 + 后禁后增量参数（模型）**：✅ 已通过（2026-12-02，用户：「采用残差版本」），记录见 [reviews/B14i1.md](reviews/B14i1.md)。后禁头（不回传梯度）第一名命中 61.4% / log loss 0.9445（整体后禁率 44.9% / 1.2387）；因子分解机后禁后加一套增量，n11 0.6229 → 0.6181；n10 在种子波动以内、n9 比种子对照差 0.0012（用户接受）；暂存 `F:\e7helper-data\rta\bundles\b14i1\`（主 + `second/`），没换进随包（B14j3 用同一结构重训后换的）。11-26 又出了新英雄**兔女郎女仆赛西莉亚**（`c5002`，木 / 精灵师），只在自由赛季有数据。**自由赛季期间要隔一两天采一轮国际服**（`engine/tools/rta_crawl_shards.ps1`，每次先问用户），不然新英雄的对局会被挤掉。B14f（画面识别）什么时候开工等用户说；B14d2（站位 / 快速分析 / 英雄统计）往后放，等 ss22 赛季更新、数据重采后再做（用户意见）。
-- **B14j3 RTA：优芬妮 / 赛西莉亚数据多了以后重训**：✅ 已通过（2026-12-03，用户：「Accept, pass review」），记录见 [reviews/B14j3.md](reviews/B14j3.md)。用户 12-02 定 B14j3 先于 B14i2。**改动都没提交**（代码、随包模型 / 速度表 / priors、文档都在主工作区）。
+- **B14j3 RTA：优芬妮 / 赛西莉亚数据多了以后重训**：✅ 已通过（2026-12-03，用户：「Accept, pass review」），记录见 [reviews/B14j3.md](reviews/B14j3.md)。用户 12-02 定 B14j3 先于 B14i2。已提交（`f6677c1`）。
   - 先把 B14j2 写死新英雄的几处改成参数：`rta speed --infer 英雄[@起始日][:pooled]`、`rta eval --new`、`tools/rta_holdout.py --new`（每名新英雄另有「含 X」子集和配对差）；默认英雄池按 `Priors.popularity()` 排（删掉 `pool.DEFAULT_INCLUDE`）；`supplement` 的分母从快照里第一次选到她的那天算起。
   - 采集：12-02 16:41 起一轮，**20:42 被 Ctrl+C 中断**（采集窗口收到的，谁按的不知道），段位低的没采全；用户定不再补采。自由赛季采到 12-01 14:59 UTC。按天核对后用户定：**优芬妮从 11-21 起**（胜率 11-26 起稳在 51–52%）、**赛西莉亚从 11-27 起**（去掉上线当天，对等胜率 52–54%），截止 11-30，不按段位筛，赛西莉亚进默认英雄池。
   - 快照 `F:\e7helper-data\rta\datasets\ss21-2026-11-14+ss21f-2026-11-30.npz`（165.9 万场，含补进的自由赛季 8.5 万场）；留出快照 `F:\e7helper-data\rta\holdout\ss21f-2026-12-01.npz`（只用 12-01）。速度表两名都从开局行动条反推：优芬妮 164 / 198 / 232、赛西莉亚 186 / 209 / 232。
   - 用 B14i1 的结构重训：测试段 11-08 ~ 11-14 n11 **0.6178**（B14j2 0.6229、B14i1 0.6181），12-01 留出日 **0.6052**（B14j2 0.6279）；后禁头第一名 61.4% / 0.9442；高估修正常数重量仍 1.50%。随包主模型 289 名、`second/` 281 名英雄（多了赛西莉亚，和刚过词表门槛的米勒莎 / 缪伊 / 绊爱）；默认英雄池赛西莉亚第 4、丽迪卡出去。
   - 审核时接受的：**自对弈 ≥ 90% 7 局 / ≥ 95% 1 局**（旧随包 3 / 0）——同样的阵容 B14i1 结构就会给更高分；真实对局上新结构报 ≥ 90% 时和 B14j2 一样准，报 ≥ 95% 时三个模型都高估约 5 个点（实际 91–92%）。audit 里预禁比旧随包那次慢 80%，同机交替计时新旧一样快（用户晚上在用电脑）。
   - 全量 `1224 passed, 9 skipped`；GPU 环境 58 个；前端 60 个 + typecheck；`rta model --check` parity 通过、一批 256 场 35 ms。
+- **B14i2 RTA：搜索接入后禁头**：✅ 已通过（2026-12-07，用户：「通过，高胜率段尾部校准可以不做，预期胜率符合大体表现就行」），记录见 [reviews/B14i2.md](reviews/B14i2.md)。**改动没提交**（代码、测试、文档都在主工作区）。
+  - 搜索的后禁博弈里「对方禁我方哪名」从整体后禁率换成后禁头（`search.ban_dist`，每个模型用自己的；旧格式回退到整体后禁率）。常数用新工具 `tools/rta_ban_mix.py` 在测试段上按 log loss 定，后禁头原样最好（T = 1、λ = 0、floor = 0）。后禁预测第一名命中 62.3%（整体后禁率 44.5%）；同机交替计时一样快；和开工时的代码比，冷门比例不变，自对弈 ≥ 90% / ≥ 95% 仍 7 / 1（70 局阵容完全一样）。
+  - `rta audit` 加 `ban`（后禁预测命中）和 `near`（近邻核对：自对弈阵容在真实对局里找相近的，按搜索说的分档，测试期另给切分模型的预测，区间按真实对局聚类）；`--lineups` 拿以前那次 audit 的阵容来算。
+  - 高胜率段：近邻核对里切分模型对相近真实对局的预测和真实大体对得上，搜索说的和真实的差距来自相近对局不是同一组对阵；能确认的只有 B14j3 量到的尾部（报 ≥ 95% 实际 91–92%），**用户定不做尾部校准**。
+  - 代码评审（用户要求按 multi-model-dev 流程，GPT-6.2 Astra 3 轮）：修了 3 个 major（`Advisor` 要求第二个模型词表是主模型的子集、调参工具按原始编号对被禁英雄、近邻区间按真实对局聚类）和 2 个 minor，1 个 minor 说明理由没改。
+  - 全量 `1239 passed, 9 skipped`；前端 60 个 + typecheck；`rta model --check` parity 通过。
+  - 会话里在 Linux 沙盒跑了 `git worktree prune`，误删了 `.claude/worktrees/` 下 15 个旧 worktree 的登记（没丢提交）。用户让「用不到的话顺手清理掉」：核对过内容都已并入 main，删了 16 个旧目录（约 6.5 GB）；之后用户又让删掉 27 个已合并的本地分支，**本地只剩 `main`**；**`b14b-rta-winrate-model-2f2020` 留着**，GPU 训练环境 `engine/.venv-rocm` 在它里面（它已经不是 git worktree 了，只当放环境的目录用）。详见审核记录「已知问题」第 7 条。
 
 ## 已有能力
 ### 设备（B01）
@@ -424,9 +431,17 @@
 - 评估：`rta eval --new 茉萝,c7016,…`（名字或编号，另有「不含新英雄」）；`tools/rta_holdout.py --new c7016,c5002`（每名新英雄「含 X」子集和配对差）。
 - 日志和临时脚本在 `F:\e7helper-data\rta\logs\b14j3\`：`phase1.ps1` ~ `phase4.ps1`（隐藏窗口的流水，进度在 `queue*.txt`）；审核时写的三个诊断脚本可以复用——`rescore.py`（两次 audit 的自对弈最终阵容换模型重新打分，分清是模型尺度还是搜索）、`calib.py`（测试段 n11 高胜率区间的预测 / 实际）、`paired_timing.py`（旧随包 / 新随包同机交替计时；旧随包的 priors / speed 在 `old-assets\`）。按天核对新英雄的脚本 `F:\e7helper-data\rta\analysis\2026-12-02\newhero_f.py`。
 
+### RTA 搜索接入后禁头（B14i2，详见 architecture.md「选秀推荐」的后禁一条和 reviews/B14i2.md）
+- `search.ban_dist(z, rates, cfg)`：softmax(后禁头 logit / `ban_temp`) 和整体后禁率按 `ban_mix` 混合、每名至少 `ban_floor`（默认 1 / 0 / 0）；`ban_rate_table(vocab, priors)`。`_Net.forward(..., ban=True)` 带回 `_Fwd.ban`；后禁头读选完 10 手的位置、看不到被禁的两格，16 行一组取第一行。结果里 `ban.likely_from`（`head` / `rates`），`info()` 每个模型多 `ban_head`。
+- `Advisor` 构造时要求第二个模型的词表是主模型的子集（局面按主模型编号拼，否则只在第二个模型里的英雄会当 UNK），不是就报错；`test_rta_model.py` 核对随包的两个。
+- `priors.postban_counts(ds, rows)`（从 `build` 抽出来，输出不变）。
+- `tools/rta_ban_mix.py <快照> <切分模型目录> [--json]`：量「对方会禁谁」的三个常数（重训后和 `rta_trust.py` 一起跑）；整体后禁率默认只用训练集算，按快照原始编号对被禁英雄。
+- `rta audit`：`--parts` 默认 `rare,selfplay,follow,ban,near`；`--ban 1000`（后禁预测命中，切分模型）；`near`（近邻核对，`NEAR_LEVELS` 4/3 ~ 2/2，`CLAIM_BINS` 分档，我方 ≥ 3 人的档给测试期的切分模型预测，± 按真实对局聚类，`distinct` = 不同的真实对局数）；`--lineups <audit.json>` 用以前那次的自对弈阵容。新加的两项用种子 + 1，前三项和以前可比。
+- 日志和临时脚本在 `F:\e7helper-data\rta\logs\b14i2\`：`base\`（开工时代码的快照；拿它跑 CLI 要**在它的 `engine\` 下**跑，见「坑」）、`paired_timing.py`（旧代码 / 新代码同机交替计时，按文件路径载入旧 `search.py`）、`pipeline*.ps1`（隐藏的流水 + `load.txt` 负载记录）、`audit-before.json` / `audit-after2.json`、`near-*3.json`、`ban-mix.json`。
+
 ### 模块与 CLI（B01，B03 / B08 更新）
 - 模块：继承 `TaskModule` / `AssistantModule`，放到 `e7helper/modules/<id>/` 就会被自动发现。参考 `modules/hello/`。
-- CLI：`doctor`、`bench`、`screenshot`、`tap`、`modules`、`run <id> [-c JSON] [-t 超时]`（经 runtime）、`scene [-f 图片] [--dismiss] [--watch]`、`capture`（新增 `--tap`）、`match`、`ocr`、`serve`（B08）、`heroes [词] [--update [--bundled]]`（B13）、`rta probe|crawl|report`（B14a，子命令组）、`rta dataset|train|eval|export|model|predict|sim|watch`（B14b）、`rta advise|preban|priors|audit`（B14c）、`rta first|herostats|speed`、`rta crawl --backfill`（B14d1）、`rta train --with-grades --no-first`、`rta predict --dir --first-prob`（B14g1）；`rta advise` / `sim` 按先动概率混合、打印先动时 / 后动时（B14g2）；`rta crawl --priority --shard`、`rta dataset --exclude 英雄@日期 --extra 赛季:英雄 --extra-until`（B14j1）。
+- CLI：`doctor`、`bench`、`screenshot`、`tap`、`modules`、`run <id> [-c JSON] [-t 超时]`（经 runtime）、`scene [-f 图片] [--dismiss] [--watch]`、`capture`（新增 `--tap`）、`match`、`ocr`、`serve`（B08）、`heroes [词] [--update [--bundled]]`（B13）、`rta probe|crawl|report`（B14a，子命令组）、`rta dataset|train|eval|export|model|predict|sim|watch`（B14b）、`rta advise|preban|priors|audit`（B14c）、`rta first|herostats|speed`、`rta crawl --backfill`（B14d1）、`rta train --with-grades --no-first`、`rta predict --dir --first-prob`（B14g1）；`rta advise` / `sim` 按先动概率混合、打印先动时 / 后动时（B14g2）；`rta crawl --priority --shard`、`rta dataset --exclude 英雄@日期 --extra 赛季:英雄 --extra-until`（B14j1）；`rta audit --ban --lineups`、`--parts` 多 `ban,near`（B14i2）。
 
 ## 关键决策
 - 基准分辨率 1600×900。本机 MuMu 已经是 1600×900（平板模式 tablet.2）。
@@ -564,15 +579,16 @@
   - 用户体感很强的新英雄可以直接进默认英雄池（优芬妮，B14j2 落实）；
   - 拆成 B14j1（数据）/ B14j2（重训）/ B14j3（新英雄数据多了再训）是我定的、用户同意；用户要「现在先训一版」，不等数据稳定。
   - B14j3（2026-12-02 ~ 12-03，用户定）：先于 B14i2、直接用 B14i1 的结构重训（新数据只训一次、随包只换一次）；采集中断后不补采；优芬妮从 11-21 起、赛西莉亚去掉上线当天，补进来的对局不按段位筛；赛西莉亚进默认英雄池（默认池改成按折成整季的次数排，不再点名收录）；**自对弈 ≥ 90% / ≥ 95% 门槛因为新结构的尺度没过，照现状接受**（「Accept, pass review」），高胜率段的高估留给 B14i2 和高估修正常数、近邻核对一起看。
+- B14i2（2026-12-04 ~ 12-07，用户定）：「对方会禁谁」的常数按测试段 log loss 定（audit 的命中率只做验收）；高胜率段只量、不改模型输出；不采国际服；不等机器空闲直接跑数（「台式工作站影响不大」）；**审核时定不做高胜率段的尾部校准**（「预期胜率符合大体表现就行」）。审核前用户要求按 multi-model-dev 流程做代码评审（任务卡 `.ai/tasks/B14i2.md`，评审副本只放这块的改动）。
 
-## 下一块：B14i2 RTA：搜索接入后禁头
-范围和验收在 ROADMAP 的 B14i2 一行（2026-12-03 补了：**随包已经是 format 3，不用再换随包**）。开工时先细化方案、和用户确认再动手。
-- 现状：随包模型（B14j3）带后禁头，`RtaModel.has_ban`、`m.run(h, c, ban=True)`、`model.ban_probs(...)` 都有（见上面 B14i1 一节）；`search.ban_values` 还用 `Advisor.ban_rates`（priors 的整体后禁率）。接入要点见下面 B14i1 一节的「B14i2 接入要点」和 [reviews/B14i1.md](reviews/B14i1.md)「已知问题 / 留给后面的」最后一条；第二个模型（`second/`）也带后禁头，旧格式回退到整体后禁率。
-- 对照：B14j3 的 `rta audit` 在 `F:\e7helper-data\rta\logs\b14j3\audit-final.json`，但那次的用时是机器状态变了以后量的；**改搜索前先在机器空闲时用现在的代码跑一遍 audit 当基准**，改完同机交替计时（照 `logs\b14j3\paired_timing.py`，换成旧代码 / 新代码）。
-- B14j3 审核时接受、留给这块一起看的：**自对弈 ≥ 90% 7 局 / ≥ 95% 1 局**（新结构的尺度；真实对局上报 ≥ 95% 时实际约 91–92%，`calib.py`）。量高估修正常数（`tools/rta_trust.py`）、加「近邻核对」（原型 `analysis\2026-11-13\near.py`）时看高胜率段的高估；后禁头一接，后禁矩阵和最后几手的叶子值都会变，自对弈的数字也会跟着变。
-- 测试段上后禁头（B14j3 切分模型）：第一名命中 61.4%、log loss 0.9442（整体后禁率 44.9% / 1.2378）——这是「真实对局上 `their_likely` 第一名命中 ≥ 55%」那条验收的参照。
-- 没提交的改动：B14j3 全部（见「当前进度」）；开工前问用户要不要先提交。
-- 自由赛季还在（ss22 按前几季的间隔约 12 月中开，没核实）：要不要再采国际服、ss22 开赛后什么时候重训，**每次先问用户**（`engine/tools/rta_crawl_shards.ps1`）。
+## 下一块：还没排定（等用户定）
+B14i2 之后 ROADMAP 里没有排定的下一块。可选的（开工前都先和用户确认）：
+- **B14f RTA：画面识别**：见下面「之后：B14f」；什么时候开工等用户说，开工时先问拆法。
+- **ss22 重训**：ss22 按前几季的间隔约 12 月中开（没核实）。开赛、新英雄养成后照「重训流程」做；**要不要采国际服每次先问用户**（`engine/tools/rta_crawl_shards.ps1`）。B14i2 起重训后多跑一个 `tools/rta_ban_mix.py`；顺带用 B14j3 的 `calib.py` 量一次尾部，记下数字就行（用户定不做尾部校准）。
+- **B14d2**（站位 / 快速分析 / 英雄统计）：等 ss22 数据重采后再做（用户意见）。
+- **B15+ 扩展模块**：装备扫描 → GVG 作业查询 → 兑换码 → 资源统计，每个单独立项。
+- B14i2 的改动没提交：开新块前问用户要不要先提交。
+- `.claude/worktrees/` 现在只剩 `b14b-rta-winrate-model-2f2020`（放 GPU 训练环境，不是 git worktree 了，别删）；以后想挪到主目录可以用 `tools/setup_rocm_venv.ps1` 在 `engine/` 下重建 `.venv-rocm`，再改 HANDOFF / 复核命令里的路径。27 个已合并的本地分支 B14i2 收尾时按用户意见删了（`git branch -d`），本地只剩 `main`。
 
 ## B14i1 RTA：后禁头 + 后禁后单独参数（模型）——✅ 已通过（2026-12-02）
 **已通过**（用户：「采用残差版本」）：结果、最终配置、给 B14i2 的接入要点见 [reviews/B14i1.md](reviews/B14i1.md)「最终配置和暂存模型」「已知问题 / 留给后面的」；下面是立项时的依据和草案（实际做法有两处改动：后禁头不往回传梯度、后禁后参数改成「共用那套 + 增量」）。
@@ -683,7 +699,7 @@ ROADMAP：助手模块 `rta_draft` 读帧自动跟随——阶段、双方段位
 3. 切分训练 `rta train -m hybrid --d 128 --layers 3 --lambda 1 --ban-lambda 1 --ban-detach --post-sep --post-residual --epochs 30`（B14i1 起：后禁头 + 后禁后增量参数；B14i1 之前的配置去掉这四个开关）+ 对照 `-m fm --k 16 --post-sep --post-residual`；`rta eval --new <新英雄>` 和上一版的模型比（**先复制上一版的 run 再评估**，见「坑」；同一张冻结的旧速度表）。
 4. 全量 `--full --calibration-from <切分 run> --epochs <最佳轮>`；`rta export <全量 run> --metrics-from <切分 run>`、`rta export <切分 run> --out assets/data/rta/second`。
 5. 新旧主模型的直接比较（赛季已经结束、没有「后一天」时，改成新切分模型和旧随包模型在测试段上比，B14j2 的做法）：另建一份含最后一天的快照放到 `holdout\`，取那一天：`python -m uv run python tools/rta_holdout.py <留出快照> --day <日期> --train <训练快照> --model <新模型目录> --model assets/data/rta [--new <新英雄编号>]`（B14g1 起是脚本；赛季末的新英雄把自由赛季最后一天留出来看她们，B14j3）；先动 / 后动差按阵容看 `tools/rta_first_gap.py`。B14g1 起训练默认三个胜率头、不看段位（快照段位是赛后的，**别再加进胜率模型**）。
-6. `rta priors`（快照里有 `--extra` 补进来的对局时只按正式赛季的行数，补采英雄另记在 `supplement` 里给界面排序，B14j2 起）、`rta speed -d <快照> --infer "英雄[@起始日][:pooled],…"`（缺官方直方图的新英雄从开局行动条反推，B14j2；来源是参数，B14j3）、`tools/rta_trust.py`（B14g2 起按先动混合）、`rta audit`（先用旧随包跑一遍当同一天的对照，再换；机器空闲时跑，计时要和上一版同机交替对比：`F:\e7helper-data\rta\logs\b14j3\paired_timing.py`；自对弈门槛没过时用同目录的 `rescore.py` 把阵容换模型打分，分清是模型还是搜索）、`rta speed`、`rta model --check`；全量单元测试放后台。默认英雄池（被选最多的 60 名，B14e2）跟着新的 priors / 主模型自动变，不用管；存过英雄池的玩家里新模型没有的英雄会被跳过。
+6. `rta priors`（快照里有 `--extra` 补进来的对局时只按正式赛季的行数，补采英雄另记在 `supplement` 里给界面排序，B14j2 起）、`rta speed -d <快照> --infer "英雄[@起始日][:pooled],…"`（缺官方直方图的新英雄从开局行动条反推，B14j2；来源是参数，B14j3）、`tools/rta_trust.py`（B14g2 起按先动混合）、`tools/rta_ban_mix.py`（B14i2：「对方会禁谁」的常数，默认 1 / 0 / 0，最好的变了再改 `SearchConfig`）、`rta audit`（B14i2 起多后禁命中和近邻核对；先用旧随包跑一遍当同一天的对照，再换；机器空闲时跑，计时要和上一版同机交替对比：`F:\e7helper-data\rta\logs\b14j3\paired_timing.py`；自对弈门槛没过时用同目录的 `rescore.py` 把阵容换模型打分，分清是模型还是搜索）、`rta speed`、`rta model --check`；全量单元测试放后台。默认英雄池（被选最多的 60 名，B14e2）跟着新的 priors / 主模型自动变，不用管；存过英雄池的玩家里新模型没有的英雄会被跳过。
 7. 冻结引擎重新打包时带上新的 `assets/data/rta/`。
 
 ## 坑
@@ -806,7 +822,7 @@ ROADMAP：助手模块 `rta_draft` 读帧自动跟随——阶段、双方段位
   - 新会话的工作区从 main 开：前面的块还没合进 main 时（B14e2 开工时 B14h 就不在 main 上），先看 `git worktree list` / 各分支，把本分支快进到上一块的提交再开工。
 - **B14g1 的几个坑**：
   - **快照里的段位是赛后的**（官方战绩的 `grade_code` / `enemy_grade_code`）：差两档的对局段位高的一方几乎全胜，进胜率模型就是漏结果。只能用在「谁先动」上（速度表按段位），评估时按段位分子集也要记得这一点。
-  - **主工作区没有 `engine/.venv-rocm`**：GPU 环境在 `.claude/worktrees/b14b-rta-winrate-model-2f2020/engine/.venv-rocm/`。在 `engine/` 下用它的 python 跑 `-m e7helper.cli rta train|eval|export …` / `-m pytest tests/test_rta_train.py tests/test_rta_export.py`，导入的是当前目录的代码。主 `.venv` 没有 torch（别 `uv sync --group train`，会和正常同步来回删装）。
+  - **主工作区没有 `engine/.venv-rocm`**：GPU 环境在 `.claude/worktrees/b14b-rta-winrate-model-2f2020/engine/.venv-rocm/`（B14i2 起那个目录已经不是 git worktree，只是放环境的地方；清理旧 worktree 时别删它）。在 `engine/` 下用它的 python 跑 `-m e7helper.cli rta train|eval|export …` / `-m pytest tests/test_rta_train.py tests/test_rta_export.py`，导入的是当前目录的代码。主 `.venv` 没有 torch（别 `uv sync --group train`，会和正常同步来回删装）。
   - 直接用速度表的先动概率混合比「不知道」的头还差（官方速度直方图混着 PvE 配装，抢一速的阵容上最不准）：要用 `model.effective_first`。以后换速度表或重训，先在测试期比一下「混合 / 只用速度表 / 不知道」三行。
   - 选秀中间补占位时按「这一手常见的英雄」（`slot_counts`）比按整体选取次数准（第 5 手平均先动概率 56.7% vs 62%，实际 52%）；还是偏向已选人数多的一方。
   - 赫尔赛蒂（c1153）限速的行要按 8 档速度分别算，逐行算很慢：用 `FirstCalc.prob_batch` 一批按档算。
@@ -839,6 +855,11 @@ ROADMAP：助手模块 `rta_draft` 读帧自动跟随——阶段、双方段位
   - **用户晚上会用电脑**（英雄联盟约占 2.4 个核，另有虚拟机、会议软件）：audit 用时、`test_bundled_model_speed` 这类计时先看负载（`Get-Process` 两次取 CPU 差），新旧比较一律同机交替。
   - Linux 沙盒里 `git show HEAD:<路径>` 偶尔报 `failed to stat … Operation not permitted`（sshfs）：在 Windows 那边 `cmd /c "git show HEAD:<路径> > 文件"`。
   - Python 的 stdout 重定向到文件是块缓冲，几十分钟的 audit 日志一直是 0 字节，看进程的 CPU 时间判断是不是还在跑；要看进度加 `-u`。
+- **B14i2 的几个坑**：
+  - **拿旧代码跑 CLI 要切到旧代码的 `engine\` 目录**：`python -m` 会把当前目录放在 `sys.path` 最前面，只设 `PYTHONPATH` 指向旧代码，跑的还是当前目录的新代码（第 1 轮基准 audit 就这样跑错了）。按文件路径载入模块（`importlib.util.spec_from_file_location`）不受影响。
+  - **又在 Linux 沙盒里跑了 `git worktree prune`**（上面「会话可能跑在 Linux 沙盒里」那条写了别跑），删掉了 15 个 Windows 建的 worktree 的登记。在沙盒里建临时 worktree（例如评审副本）用完只 `git worktree remove <路径>`，**不要 prune**。
+  - multi-model-dev 的 GPT 评审：评审脚本跑在 Linux 沙盒里，测试用 `$HOME/.local/share/e7helper-linux/engine-venv/bin/python`（不是项目里的 Windows `.venv`）。主工作区有无关的未跟踪文件（`docs/crosscheck/`、`.claude/`）时，评审脚本会把它们一起送去：先 `git worktree add --detach <会话临时目录>/xxx HEAD`，只拷这块改的文件进去，再用 `--target` 指向它。Linux 沙盒上 `test_bundled_model_speed` 过不了（一批 256 场约 76 ms，门槛 50 ms），验收命令里排除它；Codex 沙盒里 `test_rta_api.py` 会卡在 TestClient 初始化，别放进评审的验收命令。
+  - 用户会在台式机上玩游戏（战锤 3 最多占 3 个核，英雄联盟约 2 个核）：audit 的第一项就是计时，开头被打扰那次的用时作废，速度以同机交替计时为准。
 - **全量单元测试约 23 分钟**：别用 `timeout 900` 之类包着跑（B14d1 被它中途杀掉过），放后台跑、等通知。
 - **桌面版窗口默认 1280×800**（`tauri.conf.json`），最窄 1100（`App.tsx` 的 `min-w-[1100px]`）：新页面按这两个尺寸核对（浏览器面板 `resize_window`），别只看 1440×900（B14e1 一开始就是只看了大尺寸）。
 - **浏览器面板里 radix 下拉框（`Select`）点不中选项**（B14e1，面板隐藏时尤其明显）：按坐标、按元素引用、按键盘都不稳。用脚本派发 `pointerdown` / `pointerup`（`pointerType: "mouse"`）先打开触发器，等 0.4 秒，再对选项派发同样的事件。普通按钮直接 `click()` 就行。

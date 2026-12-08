@@ -116,10 +116,11 @@ class FakeModel:
     选人头 = 每名英雄固定的热度（logit），不看局面。校准是恒等的，所以胜率 = σ(logit)，结果能手算。
     order 不为 0 时，每一手再加 order × 位置编号 × 强度（让同一对英雄换顺序结果不一样）；
     preban 不为 0 时，先手方预禁的英雄按 +preban × 强度算（后手方的是 −），让预禁也有影响。
-    gap 不为 0 时（B14g2）是三头模型：先手方先动 = logit + gap、后手方先动 = logit − gap、不知道 = logit。"""
+    gap 不为 0 时（B14g2）是三头模型：先手方先动 = logit + gap、后手方先动 = logit − gap、不知道 = logit。
+    ban 给了时（B14i2）有后禁头：每一手被禁的 logit = ban[这一手的英雄]（没写的 0），只看选秀的 10 手（因果）。"""
 
     def __init__(self, strength: dict[str, float], pop: dict[str, float], order: float = 0.0, preban: float = 0.0,
-                 gap: float = 0.0):
+                 gap: float = 0.0, ban: dict[str, float] | None = None):
         import numpy as np
 
         from e7helper.core.rta import encode, rules
@@ -127,10 +128,15 @@ class FakeModel:
         codes = list(strength)
         self.vocab = encode.Vocab(heroes=codes)
         self.calibration = {"scale": [1.0] * encode.N_STATES, "bias": [0.0] * encode.N_STATES}
-        self.meta = {"kind": "fake", "run": "fake", **({"first_heads": list(encode.FIRST_HEADS)} if gap else {})}
+        self.meta = {"kind": "fake", "run": "fake", **({"first_heads": list(encode.FIRST_HEADS)} if gap else {}),
+                     **({"ban_head": True} if ban is not None else {})}
         self.gap = gap
         self.first = bool(gap)
+        self.has_ban = ban is not None
         v = self.vocab.size
+        self.b = np.zeros(v)
+        for c, x in (ban or {}).items():
+            self.b[self.vocab.hero(c)] = x
         self.s = np.zeros(v)
         self.pop = np.full(v, -30.0)
         for c, x in strength.items():
@@ -144,15 +150,20 @@ class FakeModel:
         self.sign = sign
         self.calls = 0
 
-    def run(self, heroes, ctx):
+    def run(self, heroes, ctx, ban: bool = False):
         import numpy as np
+
+        from e7helper.core.rta import encode
 
         self.calls += 1
         w = np.cumsum(self.s[heroes] * self.sign[None, :], axis=1)
         p = np.broadcast_to(self.pop, (len(heroes), heroes.shape[1], len(self.pop)))
         if self.gap:
             w = np.stack([w + self.gap, w - self.gap, w], axis=-1)
-        return w.astype(np.float32), p.astype(np.float32)
+        if not ban:
+            return w.astype(np.float32), p.astype(np.float32)
+        b = self.b[heroes[:, encode.PICK_POS:encode.PICK_POS + encode.N_PICKS]] if self.has_ban else None
+        return w.astype(np.float32), p.astype(np.float32), None if b is None else b.astype(np.float32)
 
 
     # 和 RtaModel 一样的几个高层方法（只用到 vocab / run / calibration），audit 和 sim 要用

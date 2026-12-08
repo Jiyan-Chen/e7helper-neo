@@ -20,6 +20,16 @@ def test_bundled_model_loads_and_matches_parity():
     assert m.load_seconds < 1.0
 
 
+def test_second_vocab_is_inside_main():
+    """B14i2 评审：搜索把局面按主模型的词表编号，再换成第二个模型的；只在第二个模型词表里的英雄会变成 UNK（胜率头、后禁头
+    都受影响）。切分模型的训练数据是主模型的子集，词表（被选 ≥ min_picks 次的英雄）自然也是子集——随包的两个要满足。"""
+    second = rmodel.bundled_dir() / "second"
+    if not (second / "model.onnx").exists():
+        pytest.skip("没有第二个模型")
+    main, sec = rmodel.load(), rmodel.load(second)
+    assert set(sec.vocab.heroes) <= set(main.vocab.heroes)
+
+
 def test_bundled_model_size():
     total = sum(p.stat().st_size for p in rmodel.bundled_dir().iterdir() if p.is_file())
     assert total < 5 * 1024 * 1024

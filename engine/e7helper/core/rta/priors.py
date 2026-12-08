@@ -34,6 +34,20 @@ def bundled_path() -> Path:
     return bundled_dir() / PRIORS_FILE
 
 
+def postban_counts(ds, rows: np.ndarray) -> dict[str, list[int]]:
+    """这些行（调用方挑好，priors 用正式赛季里双方 ≥ 优胜者的）里每名英雄「可被后禁（除保护位）/ 被禁」的次数 →
+    {编号: [被禁, 可被禁]}，按可被禁的次数从多到少。B14i2 的 `tools/rta_ban_mix.py` 只用训练集的行。"""
+    tok = ds.tokens[rows]
+    banned, bannable = Counter(), Counter()
+    order = np.array(rules.PICK_ORDER)
+    for side in rules.SIDES:
+        cols = encode.PICK_POS + np.flatnonzero(order == side)  # 这一方按顺序的 5 手
+        own = np.delete(tok[:, cols], rules.PROTECTED_SLOT, axis=1)
+        bannable.update(int(h) for h in own.ravel() if h >= 0)
+        banned.update(int(h) for h in tok[:, encode.BAN_POS[side]] if h >= 0)
+    return {ds.codes[h]: [int(banned[h]), int(n)] for h, n in bannable.most_common()}
+
+
 def build(ds, source: str = "") -> dict:
     """训练快照（`dataset.Dataset`）→ priors.json 的内容。只统计正式赛季；按英雄补采的对局会扭曲频率。
     预禁和后禁只看正式赛季里双方 ≥ 优胜者的对局。"""
@@ -49,13 +63,6 @@ def build(ds, source: str = "") -> dict:
         counts = Counter(tuple(sorted((ds.codes[x], ds.codes[y]))) for x, y in pair.tolist())
         preban[side] = {"total": int(len(pair)),
                         "pairs": [[x, y, n] for (x, y), n in counts.most_common(TOP_PREBAN_PAIRS)]}
-    banned, bannable = Counter(), Counter()
-    order = np.array(rules.PICK_ORDER)
-    for side in rules.SIDES:
-        cols = encode.PICK_POS + np.flatnonzero(order == side)  # 这一方按顺序的 5 手
-        own = np.delete(tok[:, cols], rules.PROTECTED_SLOT, axis=1)
-        bannable.update(int(h) for h in own.ravel() if h >= 0)
-        banned.update(int(h) for h in tok[:, encode.BAN_POS[side]] if h >= 0)
     from .speed import slot_counts
 
     return {
@@ -64,7 +71,7 @@ def build(ds, source: str = "") -> dict:
         "matches": len(tokens), "champion_plus": int(champ.sum()),
         "picks": dict(sorted(picks.items(), key=lambda kv: -kv[1])),
         "preban": preban,
-        "postban": {ds.codes[h]: [int(banned[h]), int(n)] for h, n in bannable.most_common()},
+        "postban": postban_counts(ds, np.flatnonzero(champ)),
         "slots": [dict(sorted(c.items(), key=lambda kv: -kv[1])) for c in slot_counts(tokens, ds.codes)],
         "supplement": supplement(ds, len(tokens)),
     }
