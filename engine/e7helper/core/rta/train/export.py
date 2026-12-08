@@ -14,6 +14,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import os
+import shutil
 import time
 from pathlib import Path
 
@@ -22,6 +25,8 @@ import torch
 
 from .. import encode
 from ..model import MODEL_FILE, META_FILE, PARITY_FILE, ban_probs, mix, pick_probs, win_heads
+
+ONNX_TOL = 1e-3  # onnxruntime 和 torch 的最大误差（logit / 概率）超过它就不导出；随包模型实测 ≤ 1.2e-5
 
 
 class _Export(torch.nn.Module):
@@ -97,30 +102,48 @@ def onnx_vs_torch(model: torch.nn.Module, path: Path, heroes: np.ndarray, ctx: n
 
 
 def write_bundle(model: torch.nn.Module, vocab: encode.Vocab, ckpt: dict, out: Path, *, states: list[encode.DraftState],
-                 check_inputs: tuple[np.ndarray, np.ndarray], info: dict) -> dict:
-    """导出到 out/（随包是 engine/assets/data/rta/）：model.onnx、meta.json、parity.json；返回一致性检查结果。"""
-    out.mkdir(parents=True, exist_ok=True)
-    onnx_path = out / MODEL_FILE
-    export_onnx(model, onnx_path)
+                 check_inputs: tuple[np.ndarray, np.ndarray], info: dict, allow_identity_calibration: bool = False) -> dict:
+    """导出到 out/（随包是 engine/assets/data/rta/）：model.onnx、meta.json、parity.json；返回一致性检查结果。
+    先全部写到 out 同级的临时目录，校准齐全、onnxruntime 和 torch 的误差有限且 < ONNX_TOL，才逐个换进 out；
+    失败时 out 里的文件原样不动（out 里的 priors / speed / second/ 本来就不碰）。"""
     cfg = ckpt["config"]
     first = bool(cfg.get("first", False))
     ban = bool(getattr(model, "has_ban", False))
-    ident = {"scale": [1.0] * encode.N_STATES, "bias": [0.0] * encode.N_STATES}
-    calibration = ckpt.get("calibration") or ({h: ident for h in encode.FIRST_HEADS} if first else ident)
-    parity = make_parity(model, vocab, calibration, states)
-    (out / PARITY_FILE).write_text(json.dumps(parity, ensure_ascii=False), encoding="utf-8")
-    check = onnx_vs_torch(model, onnx_path, *check_inputs)
-    meta = {
-        "format": 3 if ban else 2 if first else 1, "kind": cfg["model"], "built": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "torch": torch.__version__, "grades": bool(cfg.get("grades", True)),
-        **({"first_heads": list(encode.FIRST_HEADS)} if first else {}),
-        **({"ban_head": True} if ban else {}),
-        "opset": 18, "calibration": calibration, "vocab": vocab.to_dict(), "params": ckpt.get("params"),
-        "arch": {k: cfg[k] for k in ("d", "layers", "heads", "dropout", "lam", "k")}
-        | {k: cfg.get(k, d) for k, d in (("ban_lam", 0.0), ("ban_wide", 0), ("ban_detach", False), ("post_sep", False),
-                                               ("post_residual", False))},
-        "epoch": ckpt.get("epoch"),
-        "sha256": hashlib.sha256(onnx_path.read_bytes()).hexdigest(), "onnx_vs_torch": check, **info,
-    }
-    (out / META_FILE).write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+    calibration = ckpt.get("calibration")
+    if not isinstance(calibration, dict):  # None 或只有温度标量（效果等于恒等校准）都算缺校准
+        if not allow_identity_calibration:
+            raise ValueError("checkpoint 里没有校准参数（只有温度标量也不行；全量重训要在 `rta train --full` 时带 "
+                             "--calibration-from <切分训练的 run>），拒绝导出恒等校准")
+        ident = {"scale": [1.0] * encode.N_STATES, "bias": [0.0] * encode.N_STATES}
+        calibration = {h: ident for h in encode.FIRST_HEADS} if first else ident
+    tmp = out.parent / f".{out.name}.tmp"
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+    try:
+        onnx_path = tmp / MODEL_FILE
+        export_onnx(model, onnx_path)
+        parity = make_parity(model, vocab, calibration, states)
+        (tmp / PARITY_FILE).write_text(json.dumps(parity, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+        check = onnx_vs_torch(model, onnx_path, *check_inputs)
+        bad = {k: v for k, v in check.items() if k != "n" and not (math.isfinite(v) and v < ONNX_TOL)}
+        if bad:
+            raise RuntimeError(f"onnxruntime 和 torch 的误差超限（要求有限且 < {ONNX_TOL:g}）：{bad}；没有导出，{out} 保持原样")
+        meta = {
+            "format": 3 if ban else 2 if first else 1, "kind": cfg["model"], "built": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "torch": torch.__version__, "grades": bool(cfg.get("grades", True)),
+            **({"first_heads": list(encode.FIRST_HEADS)} if first else {}),
+            **({"ban_head": True} if ban else {}),
+            "opset": 18, "calibration": calibration, "vocab": vocab.to_dict(), "params": ckpt.get("params"),
+            "arch": {k: cfg[k] for k in ("d", "layers", "heads", "dropout", "lam", "k")}
+            | {k: cfg.get(k, d) for k, d in (("ban_lam", 0.0), ("ban_wide", 0), ("ban_detach", False), ("post_sep", False),
+                                                   ("post_residual", False))},
+            "epoch": ckpt.get("epoch"),
+            "sha256": hashlib.sha256(onnx_path.read_bytes()).hexdigest(), "onnx_vs_torch": check, **info,
+        }
+        (tmp / META_FILE).write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+        out.mkdir(parents=True, exist_ok=True)
+        for name in (MODEL_FILE, PARITY_FILE, META_FILE):
+            os.replace(tmp / name, out / name)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
     return check

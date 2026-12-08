@@ -196,3 +196,52 @@ def test_ban_head_exports_and_runtime(tmp_path, monkeypatch):
     next(c for c in parity["cases"] if "ban" in c)["ban"][0] += 0.01
     (bad / rmodel.PARITY_FILE).write_text(json.dumps(parity), encoding="utf-8")
     assert not rmodel.RtaModel(bad).check()["ok"]
+
+
+def _export_args(ds, vocab):
+    rows = np.arange(len(ds))[-12:]
+    x = ds.encode(vocab, rows)
+    return dict(states=[ds.state(int(r), n) for n, r in enumerate(rows)], check_inputs=(x["heroes"], x["ctx"]), info={})
+
+
+def _snapshot(folder):
+    return {p.name: p.read_bytes() for p in folder.iterdir()}
+
+
+def test_export_refuses_missing_calibration(bundle, tmp_path):
+    """CR-model #2：checkpoint 里没有校准参数（全量重训没带 --calibration-from）→ 报错、不写任何东西；显式允许才写恒等校准。"""
+    ds, model, vocab, ckpt, _, _ = bundle
+    no_cal = {**ckpt, "calibration": None}
+    out = tmp_path / "bundle"
+    # None 和只有温度标量（rta eval 在没有 val_logits 时写的 1.0，效果等于恒等校准）都算缺校准
+    for bad in (None, 1.0):
+        with pytest.raises(ValueError, match="--calibration-from"):
+            export.write_bundle(model, vocab, {**ckpt, "calibration": bad}, out, **_export_args(ds, vocab))
+    assert not out.exists() and not (tmp_path / ".bundle.tmp").exists()
+    export.write_bundle(model, vocab, no_cal, out, **_export_args(ds, vocab), allow_identity_calibration=True)
+    meta = json.loads((out / rmodel.META_FILE).read_text(encoding="utf-8"))
+    assert all(meta["calibration"][h]["scale"] == [1.0] * 12 for h in "FSU")
+
+
+@pytest.mark.parametrize("bad", [0.5, float("nan"), float("inf")])
+def test_export_is_atomic_when_onnx_error_too_large(bundle, tmp_path, monkeypatch, bad):
+    """CR-model #3：onnxruntime 和 torch 的误差超限（含 NaN / inf）→ 报错，目标目录里的旧文件（含 priors 之类别的文件）原样不动，
+    同级不留临时目录。"""
+    ds, model, vocab, ckpt, _, _ = bundle
+    out = tmp_path / "bundle"
+    out.mkdir()
+    for name, data in ((rmodel.MODEL_FILE, b"old-onnx"), (rmodel.META_FILE, b'{"old": 1}'),
+                       (rmodel.PARITY_FILE, b'{"old": 2}'), ("priors.json", b"{}")):
+        (out / name).write_bytes(data)
+    before = _snapshot(out)
+    real = export.onnx_vs_torch
+    monkeypatch.setattr(export, "onnx_vs_torch", lambda *a, **k: {**real(*a, **k), "win_logit": bad})
+    with pytest.raises(RuntimeError, match="误差超限"):
+        export.write_bundle(model, vocab, ckpt, out, **_export_args(ds, vocab))
+    assert _snapshot(out) == before
+    assert [p.name for p in tmp_path.iterdir()] == ["bundle"]
+    # 误差正常时同一个目录能导出，priors.json 还在
+    monkeypatch.setattr(export, "onnx_vs_torch", real)
+    export.write_bundle(model, vocab, ckpt, out, **_export_args(ds, vocab))
+    assert (out / "priors.json").read_bytes() == b"{}" and rmodel.RtaModel(out).check()["ok"]
+    assert [p.name for p in tmp_path.iterdir()] == ["bundle"]
