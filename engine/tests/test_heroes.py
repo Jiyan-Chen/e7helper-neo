@@ -606,6 +606,34 @@ def test_update_wiki_cards_skip_bad_face_id(tmp_path):
     assert not any("bad-" in c for c in fetch.calls)
 
 
+def test_update_keeps_wiki_only_hero_missing_this_time(tmp_path):
+    """角色列表下载成功，但以前收录的 e7.wiki 独占英雄这次没被收进来（face_id 格式不对 / 卡片缺了 / 详情下载失败）：留着。"""
+    others = [c for c in [*CARDS, MORO_CARD] if c["face_id"] != "c2187"]
+    bad_face = {**MORO_CARD, "face_id": 2187}
+    detail = hero_update.WIKI_ASSETS + f"/static/heroes/{MORO_CARD['code']}.json"
+    for case in ("bad_face_id", "no_card", "detail_failed"):
+        target = tmp_path / case
+        update_heroes(target, None, fetch=_moro_fetch())
+        file = read_hero_file(target / "heroes.json")
+        before = {h.code: h for h in file.heroes}["c2187"]
+        assert before.source == "wiki"
+        fetch = _moro_fetch()
+        if case == "bad_face_id":
+            cards = [*others, bad_face]
+        elif case == "no_card":
+            cards = others
+        else:
+            cards = [*others, MORO_CARD]
+            del fetch.files[detail]  # 详情这次下载失败
+        fetch.files[hero_update.WIKI_CARDS_URL] = json.dumps({"data": cards}, ensure_ascii=False).encode()
+        res = update_heroes(target, file, fetch=fetch)
+        assert res.wiki_error == "", case
+        assert "c2187" not in res.removed, case
+        assert res.wiki_only == ["c2187"], case
+        after = {h.code: h for h in read_hero_file(target / "heroes.json").heroes}["c2187"]
+        assert (after.name, after.aliases, after.source) == (before.name, before.aliases, "wiki"), case
+
+
 def test_update_wiki_cards_all_bad_falls_back(tmp_path):
     """角色列表里一张 face_id 是字符串的卡片都没有：和 data 为空一样，走 e7.wiki 不可用的回退。"""
     update_heroes(tmp_path, None, fetch=_wiki_fetch(_herodata_with_slugs()))
