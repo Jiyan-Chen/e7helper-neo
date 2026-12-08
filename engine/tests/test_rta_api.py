@@ -243,3 +243,34 @@ def test_first_endpoint(client, monkeypatch):
     assert d["mine"] == 1.0
     assert client.post("/api/rta/first", json={"mine": [], "theirs": ["c00"]}).status_code == 422
     assert client.get("/api/rta/model").json()["speed"]["heroes"] == 30
+
+
+def test_pool_save_concurrent(tmp_path, monkeypatch):
+    """GUI 编辑英雄池时两次自动保存重叠：临时文件不能共用，两次都成功（用屏障让两次都写完临时文件才一起 replace）。"""
+    import os
+    import threading
+
+    barrier = threading.Barrier(2, timeout=10)
+    real = os.replace
+
+    def replace(src, dst):
+        barrier.wait()
+        return real(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    path = tmp_path / "pool.json"
+    errors = []
+
+    def run(code):
+        try:
+            rpool.save(rpool.Pool(heroes=[rpool.PoolHero(code=code)]), path)
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+
+    ts = [threading.Thread(target=run, args=(c,)) for c in ("c01", "c02")]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(15)
+    assert errors == []
+    assert rpool.load(path).codes in (["c01"], ["c02"]) and sorted(p.name for p in tmp_path.iterdir()) == ["pool.json"]

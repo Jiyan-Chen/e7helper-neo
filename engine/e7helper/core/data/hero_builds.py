@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
 import urllib.request
 from collections import Counter, defaultdict
@@ -188,7 +189,7 @@ def get_builds(hero: Hero, cache_dir: Path, artifacts: dict[str, dict], *, refre
         raise BuildsError(str(e)) from e
     out = {"code": hero.code, "format": CACHE_FORMAT, "fetched": now, **summarize(rows, artifacts)}
     cache_dir.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
+    tmp = path.with_suffix(f".{threading.get_ident()}.tmp")  # 带线程号：同一英雄的并发请求不共用临时文件
     tmp.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, path)
     return out

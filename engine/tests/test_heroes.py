@@ -1,6 +1,7 @@
 """B13：英雄数据库（离线：下载用假的 fetch，数据目录和随包目录都用临时目录）。"""
 
 import json
+import os
 import threading
 import urllib.request
 
@@ -828,3 +829,202 @@ def test_api_artifact_icon(wiki_client, tmp_path, monkeypatch):
     r = wiki_client.get("/api/artifacts/efm99/icon")
     assert r.status_code == 502 and r.json()["error"]["code"] == "icon_failed"
     assert wiki_client.get("/api/artifacts/a.b/icon").status_code == 404
+
+
+# ---------------------------------------------------------------- 全量评审 K-heroes：更新的几处容错、临时文件名
+
+STUN = hero_update.WIKI_ASSETS + "/static/effects/stic_stun.webp"
+
+
+def test_update_retries_missing_detail_icons(tmp_path):
+    """详情图标这次下载失败：详情已经写盘，下次更新（卡片更新时间没变）也要把缺的图标补上。"""
+    fetch = _wiki_fetch(_herodata_with_slugs())
+    del fetch.files[STUN]
+    res = update_heroes(tmp_path, None, fetch=fetch)
+    assert res.details == 2 and res.detail_icons == 4
+    assert not (tmp_path / "details" / "icons" / "stic_stun.webp").exists()
+    file = read_hero_file(tmp_path / "heroes.json")
+
+    fetch2 = _wiki_fetch(_herodata_with_slugs())  # 恢复了；详情的更新时间没变，不会重新下载
+    res2 = update_heroes(tmp_path, file, fetch=fetch2)
+    assert res2.details == 0 and res2.detail_icons == 1
+    assert (tmp_path / "details" / "icons" / "stic_stun.webp").read_bytes() == WEBP
+    assert not any("/static/heroes/" in c for c in fetch2.calls)
+    # 都补齐了：再更新不再下载图标
+    fetch3 = _wiki_fetch(_herodata_with_slugs())
+    assert update_heroes(tmp_path, file, fetch=fetch3).detail_icons == 0
+    assert not any("/static/" in c for c in fetch3.calls)
+
+
+def test_update_old_detail_without_icon_urls(tmp_path):
+    """旧版本写的详情文件没有 icon_urls 字段：照常读、更新不报错，也没有图标可补。"""
+    update_heroes(tmp_path, None, fetch=_wiki_fetch(_herodata_with_slugs()))
+    file = read_hero_file(tmp_path / "heroes.json")
+    for p in (tmp_path / "details").glob("*.json"):
+        d = json.loads(p.read_text(encoding="utf-8"))
+        d.pop("icon_urls", None)
+        p.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+    res = update_heroes(tmp_path, file, fetch=_wiki_fetch(_herodata_with_slugs()))
+    assert res.details == 0 and res.detail_icons == 0 and not res.changed
+
+
+def test_update_old_detail_missing_icon_is_redownloaded(tmp_path):
+    """升级前写的详情（没有 icon_urls）引用的图标缺了、卡片更新时间没变：详情重下一次，缺的图标补上；图标齐的不重下。"""
+    update_heroes(tmp_path, None, fetch=_wiki_fetch(_herodata_with_slugs()))
+    file = read_hero_file(tmp_path / "heroes.json")
+    for p in (tmp_path / "details").glob("*.json"):
+        d = json.loads(p.read_text(encoding="utf-8"))
+        d.pop("icon_urls", None)
+        p.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+    fetch = _wiki_fetch(_herodata_with_slugs())
+    assert update_heroes(tmp_path, file, fetch=fetch).details == 0  # 图标齐全：不重下
+    assert not any("/static/heroes/" in c for c in fetch.calls)
+
+    (tmp_path / "details" / "icons" / "stic_stun.webp").unlink()
+    fetch2 = _wiki_fetch(_herodata_with_slugs())
+    res = update_heroes(tmp_path, file, fetch=fetch2)
+    assert res.details == 2 and res.detail_icons == 1  # 两名英雄的旧详情都引用了它
+    assert (tmp_path / "details" / "icons" / "stic_stun.webp").read_bytes() == WEBP
+    assert json.loads((tmp_path / "details" / "c2111.json").read_text(encoding="utf-8"))["icon_urls"]
+    fetch3 = _wiki_fetch(_herodata_with_slugs())  # 新详情带上了 icon_urls：以后不再重下
+    assert update_heroes(tmp_path, file, fetch=fetch3).details == 0
+    assert not any("/static/" in c for c in fetch3.calls)
+
+
+def test_update_partial_cards_keeps_names(tmp_path):
+    """e7.wiki 角色列表这次只回来一部分：不在列表里的英雄沿用旧的中文名 / 昵称，Fribbels 的其他字段照常更新。"""
+    update_heroes(tmp_path, None, fetch=_wiki_fetch(_herodata_with_slugs()))
+    file = read_hero_file(tmp_path / "heroes.json")
+    data = _herodata_with_slugs()
+    data["Mei Lin"]["calculatedStatus"]["lv60SixStarFullyAwakened"]["spd"] = 120
+    fetch = _wiki_fetch(data, cards=[CARDS[0]])
+    res = update_heroes(tmp_path, file, fetch=fetch)
+    assert res.wiki_error == "" and res.missing_names == []
+    by = {h.code: h for h in read_hero_file(tmp_path / "heroes.json").heroes}
+    assert (by["c1191"].name, by["c1191"].aliases) == ("梅铃", ["meiling", "梅林"])
+    assert by["c1191"].stats["spd"] == 120 and res.modified == ["c1191"]
+    assert by["c2111"].aliases == ["星法", "xingfa"]  # 有卡片的照旧
+
+
+def test_update_partial_cards_takes_new_zh_name(tmp_path):
+    """以前没有中文名（用的英文名）、这次 Fribbels 有简中了，又没有卡片：用新的简中名。"""
+    update_heroes(tmp_path, None, fetch=FakeFetch(_herodata_with_slugs()))
+    file = read_hero_file(tmp_path / "heroes.json")
+    assert {h.code: h.name for h in file.heroes}["c1191"] == "Mei Lin"
+    fetch = _wiki_fetch(_herodata_with_slugs(), cards=[CARDS[0]])
+    fetch.files[hero_update.ZH_PATH] = json.dumps({**ZH_ART, "Mei Lin": "梅铃"}, ensure_ascii=False).encode()
+    res = update_heroes(tmp_path, file, fetch=fetch)
+    assert {h.code: h.name for h in read_hero_file(tmp_path / "heroes.json").heroes}["c1191"] == "梅铃"
+    assert res.missing_names == []
+
+
+@pytest.mark.parametrize("body", [b'{"error":"pending"}', b"{}", b'{"code":"mei-lin","skills":[]}', b"null", b"[]"])
+def test_update_bad_detail_keeps_old(tmp_path, body):
+    """详情接口返回 200 的错误对象 / 半成品：旧详情文件不动、记为失败，下次更新还会重试。"""
+    update_heroes(tmp_path, None, fetch=_wiki_fetch(_herodata_with_slugs()))
+    file = read_hero_file(tmp_path / "heroes.json")
+    path = tmp_path / "details" / "c1191.json"
+    before = path.read_bytes()
+    cards = [CARDS[0], {**CARDS[1], "update_time": "2026-10-20T00:00:00.000Z"}]
+    fetch = _wiki_fetch(_herodata_with_slugs(), cards=cards)
+    fetch.files[hero_update.WIKI_ASSETS + "/static/heroes/mei-lin.json"] = body
+    res = update_heroes(tmp_path, file, fetch=fetch)
+    assert res.details == 0 and res.detail_failed == ["c1191"]
+    assert path.read_bytes() == before
+    # e7.wiki 恢复后下次更新重新下载
+    res2 = update_heroes(tmp_path, file, fetch=_wiki_fetch(_herodata_with_slugs(), cards=cards))
+    assert res2.details == 1 and res2.detail_failed == []
+    assert json.loads(path.read_text(encoding="utf-8"))["source_updated"] == "2026-10-20 00:00:00"
+
+
+@pytest.mark.parametrize("detail", [None, {"nameEn": "Bunny Girl Great Detective Moro", "stats": [1, 2]}])
+def test_update_wiki_only_bad_detail_keeps_old(tmp_path, detail):
+    """e7.wiki 独占英雄的详情是 null / stats 是列表：更新不报错，以前补上的这名英雄原样留着。"""
+    update_heroes(tmp_path, None, fetch=_moro_fetch())
+    file = read_hero_file(tmp_path / "heroes.json")
+    before = {h.code: h for h in file.heroes}["c2187"]
+    fetch = _moro_fetch()
+    fetch.files[hero_update.WIKI_ASSETS + f"/static/heroes/{MORO_CARD['code']}.json"] = json.dumps(detail).encode()
+    res = update_heroes(tmp_path, file, fetch=fetch)
+    assert res.wiki_error == "" and res.wiki_only == ["c2187"] and "c2187" not in res.modified
+    assert {h.code: h for h in read_hero_file(tmp_path / "heroes.json").heroes}["c2187"] == before
+    # 第一次就遇到这种详情：这次先不加，也不报错
+    res2 = update_heroes(tmp_path / "fresh", None, fetch=fetch)
+    assert res2.wiki_only == [] and "c2187" not in {h.code for h in read_hero_file(tmp_path / "fresh" / "heroes.json").heroes}
+
+
+def test_update_artifacts_only_change_is_reported(tmp_path):
+    """只有神器表变了：heroes.json 没变，但 UpdateResult 里能看出神器表写了盘（接口据此 reload）。"""
+    update_heroes(tmp_path, None, fetch=_wiki_fetch(_herodata_with_slugs()))
+    file = read_hero_file(tmp_path / "heroes.json")
+    res = update_heroes(tmp_path, file, fetch=_wiki_fetch(_herodata_with_slugs()))
+    assert not res.changed and not res.artifacts_changed
+    fetch = _wiki_fetch(_herodata_with_slugs())
+    fetch.files[hero_update.ZH_PATH] = json.dumps({**ZH_ART, "Fairy Tale for a Nightmare": "新译名"}, ensure_ascii=False).encode()
+    res2 = update_heroes(tmp_path, file, fetch=fetch)
+    assert not res2.changed and res2.details == 0 and res2.detail_icons == 0 and res2.icons == 0
+    assert res2.artifacts_changed
+    assert json.loads((tmp_path / "artifacts.json").read_text(encoding="utf-8"))["efm19"]["name"] == "新译名"
+
+
+def test_api_update_reloads_when_only_artifacts_changed(wiki_client, monkeypatch):
+    """只有神器表变了：接口也要 reload，新神器名不用重启引擎就能显示。"""
+    assert heroes_mod.heroes().artifacts()["efm19"]["name"] == "噩梦童话"  # 先把神器表读进缓存
+    fetch = _wiki_fetch(_herodata_with_slugs())
+    fetch.files[hero_update.ZH_PATH] = json.dumps({**ZH_ART, "Fairy Tale for a Nightmare": "新译名"}, ensure_ascii=False).encode()
+    monkeypatch.setattr(hero_update, "MirrorFetcher", lambda: fetch)
+    d = wiki_client.post("/api/heroes/update").json()
+    assert not d["changed"] and d["artifacts_changed"]
+    assert heroes_mod.heroes().artifacts()["efm19"]["name"] == "新译名"
+
+
+def test_api_detail_hides_icon_urls(wiki_client):
+    assert "icon_urls" not in wiki_client.get("/api/heroes/c2111/detail").json()
+
+
+def _meet_before_replace(monkeypatch):
+    """两个线程都把临时文件写完之后才一起 os.replace（用屏障，不靠 sleep）。"""
+    barrier = threading.Barrier(2, timeout=10)
+    real = os.replace
+
+    def replace(src, dst):
+        barrier.wait()
+        return real(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+
+
+def _run_twice(fn):
+    errors = []
+
+    def run():
+        try:
+            fn()
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+
+    ts = [threading.Thread(target=run) for _ in range(2)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(15)
+    return errors
+
+
+def test_get_builds_concurrent_refresh(tmp_path, monkeypatch):
+    """同一名英雄的配装同时刷新两次：临时文件不能共用，两次都成功。"""
+    _meet_before_replace(monkeypatch)
+    fetch = lambda n: json.dumps({"data": ROWS}).encode()  # noqa: E731
+    assert _run_twice(lambda: get_builds(HEROES[0], tmp_path, {}, fetch=fetch, now=1000)) == []
+    assert json.loads((tmp_path / f"{HEROES[0].code}.json").read_text(encoding="utf-8"))["total"] == 3
+
+
+def test_cached_download_concurrent(tmp_path, monkeypatch):
+    """同一件神器的图标同时第一次下载两次：临时文件不能共用，两次都成功。"""
+    from e7helper.api import heroes as api_heroes
+
+    _meet_before_replace(monkeypatch)
+    monkeypatch.setattr(hero_update, "MirrorFetcher", lambda: (lambda url: PNG))
+    path = tmp_path / "artifacts" / "efm19.png"
+    errors = _run_twice(lambda: api_heroes._cached_download(path, "u", (b"\x89PNG",), "icon_failed", "神器图标"))
+    assert errors == [] and path.read_bytes() == PNG

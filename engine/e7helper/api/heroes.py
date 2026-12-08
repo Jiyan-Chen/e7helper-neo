@@ -48,7 +48,7 @@ def _cached_download(path, url: str, magic: tuple[bytes, ...], code: str, what: 
         if not data.startswith(magic):
             raise ApiError(502, code, f"{what}下载失败：文件不对")
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
+        tmp = path.with_suffix(f".{threading.get_ident()}.tmp")  # 带线程号：同一神器的并发请求不共用临时文件
         tmp.write_bytes(data)
         tmp.replace(path)
     return path
@@ -93,7 +93,7 @@ def build_heroes_router() -> APIRouter:
         det = heroes().detail(code)
         if det is None:
             raise ApiError(404, "no_detail", f"没有这名英雄的详情：{code}")
-        return det.model_dump()
+        return det.model_dump(exclude={"icon_urls"})
 
     @r.get("/heroes/{code}/builds", summary="Fribbels 配装统计")
     def builds(code: str, refresh: bool = False) -> dict:
@@ -142,7 +142,7 @@ def build_heroes_router() -> APIRouter:
                                                 other_dirs=[d for d in db.dirs if d != target])
             except hero_update.UpdateError as e:
                 raise ApiError(502, "update_failed", str(e)) from e
-            if res.changed or res.icons or res.details or res.detail_icons:
+            if res.changed or res.icons or res.details or res.detail_icons or res.artifacts_changed:
                 db = reload_heroes()
             return {**res.to_dict(), "count": len(db), "origin": db.origin}
         finally:
