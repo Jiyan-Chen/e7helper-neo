@@ -141,6 +141,30 @@ def test_pool_short_later_round_is_not_limited():
     assert len(reply) == 2 and not set(reply) <= {"c05", "c06"}
 
 
+def test_pool_rare_heroes_are_capped(monkeypatch):
+    # 英雄池里冷门英雄很多（老账号勾了一百多名）：按先验只补前 pool_rare_max 名，首层两两组合不会爆
+    rares = [f"r{i:02d}" for i in range(30)]
+    strength = STRENGTH | {r: 3.0 for r in rares}
+    pop = POP | {r: -6.0 - 0.1 * i for i, r in enumerate(rares)}  # 先验 r00 > r01 > …，都远低于 min_common
+    adv = search.Advisor(FakeModel(strength, pop), fake_priors(PICKS | {r: 100 for r in rares}))
+    roots = []
+    orig = search._Search.eligible
+
+    def spy(self, prior, mine, need=1):
+        out = orig(self, prior, mine, need)
+        if mine and not roots:  # 第一次调用 = 根上我方这一轮的候选
+            roots.append([self.code(i) for i in out])
+        return out
+
+    monkeypatch.setattr(search._Search, "eligible", spy)
+    out = adv.advise(state(["c00"]), "S", pool=CODES + rares, budget=0.0)
+    cap = adv.cfg.pool_rare_max
+    picked = [c for c in roots[0] if c in rares]
+    assert picked == rares[:cap]  # 只补先验最高的那几名
+    assert len(roots[0]) <= adv.cfg.keep_top + cap
+    assert out["recommend"] and not out["pool_short"]
+
+
 def test_unknown_heroes_in_state_are_listed():
     # B14h：快照里去掉的新英雄选进局面时按 UNK 算，也要列出来（和英雄池里的合在一起，不重复）
     out = advisor().advise(state(["c98"]), "S", pool=["c05", "c99", "c98"])
@@ -356,6 +380,21 @@ def test_deadline_truncates_but_still_answers():
     out = advisor().advise(state(["c00"]), "S", budget=0.0)
     assert out["stats"]["truncated"] and out["stats"]["depth"] == 1
     assert len(out["recommend"]) == 8 and out["recommend"][0]["depth"] == 1
+
+
+def test_truncated_layers_are_not_compared(monkeypatch):
+    # 模拟时间只够第一名算第 2 层：只有它往下算（第 3 层也算），其余停在第 1 层。浅层的分数没扣对手回应，
+    # 比第一名高，但不能拿来比：不标「差距不明显」，gap 只和同一层的第一名比（不为正）
+    orig = search._Search.level2
+    monkeypatch.setattr(search._Search, "level2", lambda self, cands, n1: orig(self, cands[:1], n1))
+    recs = advisor().advise(state([]), "F")["recommend"]
+    top = recs[0]
+    assert top["depth"] == 3 and all(r["depth"] == 1 for r in recs[1:])
+    assert any(r["score"] > top["score"] for r in recs[1:])  # 确实出现了浅层分数比第一名高的情况
+    assert not top["close"]  # 同一层没有次名
+    assert all(not r["close"] for r in recs[1:])
+    assert all(r["gap"] <= 0 for r in recs) and top["gap"] == 0 and recs[1]["gap"] == 0  # 浅一层的第一名
+    assert recs[2]["gap"] == pytest.approx(recs[2]["score"] - recs[1]["score"])
 
 
 def test_cache():
