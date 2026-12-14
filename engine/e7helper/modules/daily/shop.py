@@ -284,7 +284,7 @@ class Shop:
             cards = self._scan(scene)
 
     def _handle(self, spec: Spec, card: Card) -> bool:
-        """处理一张目标卡片。返回 True 表示还要继续看它（买了一部分、或越买越贵的还没到次数）。"""
+        """处理一张目标卡片。返回 True 表示还要继续看它（买了一部分、越买越贵的还没到次数、或这次没买成要再试）。"""
         cfg = self.cfg
         rem = card.remaining
         if not card.buyable or rem == 0:
@@ -315,6 +315,10 @@ class Shop:
             self.log.warning("  %s：点了 %d 次都没买成，跳过", spec.label, MAX_ATTEMPTS)
             return False
         top = self._read_top()
+        if top.skystone is None:
+            # 买完要核对天空石没变；读不出就不买，免得付了款才判异常、停掉整个任务
+            self.log.warning("  %s：顶栏读不出天空石，不买", spec.label)
+            return False
         held = None if spec.currency is FREE else top.get(spec.currency)
         if spec.currency is not FREE:
             if held is None:
@@ -335,9 +339,11 @@ class Shop:
             return False  # dry-run 核对完 / 购买框不对，跳过
         got, left = result
         if not got:
+            # 没买成（点击被吞、购买框没出现）：留在待买列表里重扫再试，次数到 MAX_ATTEMPTS 由上面拦住
             self._attempts[spec.item] = self._attempts.get(spec.item, 0) + 1
+            return True
         if spec.item in RISING:
-            return got > 0
+            return True
         if got and left <= 0:
             self._mark(spec, "买完")
             return False
