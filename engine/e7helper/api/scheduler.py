@@ -9,6 +9,7 @@
 
 规则：
 - 服务没开的时候错过的时刻，启动后只补跑一次（下一次从这次运行算起）。
+- 改了触发方式（时刻、间隔……）：下一次从修改的那一刻往后算，不补跑新设置下已经错过的时刻。
 - 到点时有任务在跑：`on_busy="queue"`（默认）排队，空闲后按入队先后启动；排队超过 max_wait_minutes 就放弃这一次。
   `on_busy="skip"` 直接跳过。每条计划最多排一个。
 - 到点（或排队轮到）时设备没连上、或者连接已失效（MuMu 被关掉或重启）：先试着连一次，连不上就跳过，不计失败。
@@ -86,7 +87,7 @@ class ScheduleState(BaseModel):
 
     created: datetime
     next_run: datetime | None = None
-    last_attempt: datetime | None = None  # 上次运行结束或跳过的时间：下一次从这里算
+    last_attempt: datetime | None = None  # 上次运行结束或跳过（或改触发方式）的时间：下一次从这里算
     last_started: datetime | None = None
     last_ended: datetime | None = None
     last_status: str | None = None
@@ -230,12 +231,17 @@ class Scheduler:
                 raise ApiError(422, "invalid_schedule", "计划不合法", validation_detail(e)) from e
             spec = self._normalize(spec)
             was_enabled = s.enabled
+            trigger_changed = spec.trigger != s.trigger
             for k, v in spec.model_dump().items():
                 setattr(s, k, getattr(spec, k) if k == "trigger" else v)
             if not was_enabled and s.enabled:
                 s.state.failures = 0
             s.state.queued_since = None  # 改过的计划不再按旧的排队，按新的 next_run 来
-            self._refresh(self.clock())
+            now = self.clock()
+            if trigger_changed:
+                # 从修改的那一刻往后算：例如每日 10:00 改成 18:00，不会因为「昨天 18:00 错过了」立刻补跑
+                s.state.last_attempt = now
+            self._refresh(now)
         self.save()
         self._publish(s, "updated")
         return self.get(sid)

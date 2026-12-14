@@ -524,6 +524,35 @@ def test_update_cancels_queue_and_uses_new_next_run(env):
     assert not engine.busy and len(engine.task_history()) == 2  # 第一次 + slow，改过的计划没有开跑
 
 
+def test_trigger_change_counts_from_edit_time(env):
+    """每日计划改了时刻，不补跑新时刻下「已经错过」的那一次；interval 改小也一样。"""
+    engine, sched, clock, events = env
+
+    def hhmm(**kw) -> str:
+        return (clock() + timedelta(**kw)).astimezone(BEIJING).strftime("%H:%M")
+
+    sid = sched.create(_spec(trigger={"type": "daily", "at": hhmm(hours=1)}))["id"]
+    clock.advance(hours=2)
+    sched.tick()  # 到点跑一次
+    _settle(engine, sched, sid)
+    _wait_finished(events, sid, 1)
+    clock.advance(hours=1)
+    # 新时刻在上次运行之后、现在之前：旧代码会当成错过的时刻立刻补跑
+    sched.update(sid, {"trigger": {"type": "daily", "at": hhmm(minutes=-30)}})
+    assert sched.schedules[sid].state.next_run > clock()
+    sched.tick()
+    assert not engine.busy and len(engine.task_history()) == 1
+
+    sched.update(sid, {"trigger": {"type": "interval", "minutes": 10}})
+    clock.advance(minutes=5)
+    sched.tick()
+    assert not engine.busy and len(engine.task_history()) == 1
+    clock.advance(minutes=6)
+    sched.tick()  # 修改后满 10 分钟才跑
+    _settle(engine, sched, sid)
+    assert len(engine.task_history()) == 2
+
+
 def test_start_failure_count_is_saved(env, monkeypatch):
     engine, sched, clock, _ = env
 
