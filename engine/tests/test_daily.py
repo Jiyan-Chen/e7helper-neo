@@ -438,7 +438,7 @@ def test_mail_sort_stuck_skips_without_failing(tmp_path):
     _assert_safe(sim)
     run = _history(tmp_path)[-1]
     assert sim.mail_claims == 0 and run["mails"] == [] and run["failures"] == 0
-    assert "排序" in run["items"]["mail"] and sim.sort_menus == daily.MAIL_SORT_TRIES
+    assert "排序" in run["items"]["mail"] and sim.sort_menus == daily.MAIL_SORT_TRIES + 1  # 最后再打开读一次
     assert sim.screen == "daily_lobby_ready"
 
 
@@ -468,6 +468,17 @@ def test_mail_sort_last_round_success_counts(tmp_path):
     assert result.status is TaskStatus.SUCCEEDED, result.error
     _assert_safe(sim)
     assert sim.sort_menus == daily.MAIL_SORT_TRIES and sim.mail_sort == "asc" and sim.mail_claims == 1
+
+
+def test_mail_sort_last_round_success_unclear_list(tmp_path, monkeypatch):
+    """最后一轮才切成升序、当前屏又看不出顺序（只有一封）：再打开菜单读一次，是升序就收起、照常领。"""
+    orig = page.scan_mail
+    monkeypatch.setattr(daily.page, "scan_mail", lambda vision, frame: orig(vision, frame)[:1])
+    sim = DailySim(mail_sort="received", sort_stuck=2)
+    result = _run(sim, tmp_path, dry_run=False, forest=False, covenant=False, mail_max_hours=168, mail_max_claims=1)
+    assert result.status is TaskStatus.SUCCEEDED, result.error
+    _assert_safe(sim)
+    assert sim.sort_menus == daily.MAIL_SORT_TRIES + 1 and sim.mail_sort == "asc" and sim.mail_claims == 1
 
 
 def test_mail_sort_unclear_checks_menu(tmp_path, monkeypatch):

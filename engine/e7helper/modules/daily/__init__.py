@@ -295,12 +295,16 @@ class DailyModule(TaskModule):
             self.log.info("邮件列表不是按剩余时间升序（菜单：%s），切换排序", menu)
             ctl.tap_rect(page.MAIL_SORT_REMAIN if menu == "other" else page.MAIL_SORT_ARROW, delay=False)
             self._wait_mail_menu_closed()  # 没收起来（点击被吞）下一轮重读菜单
-        # 最后一轮的切换也要看结果
+        # 最后一轮的切换也要看结果：当前屏看不出顺序（例如只有一封）就再打开菜单读一次，不再切换
         if self._mail_sort_menu(ctl.screenshot()) is None:
             if self._mail_sorted():
                 return
-        else:
+            ctl.tap_rect(page.MAIL_SORT_BAR, delay=False)
+        menu = self._stable(self._mail_sort_menu)
+        if menu is not None:
             ctl.tap_rect(page.MAIL_SORT_BAR, delay=False)  # 收起菜单（收不起来回大厅时会按返回）
+            if menu == "asc" and self._wait_mail_menu_closed():
+                return
         self.log.warning("邮件列表切不到按剩余时间升序，跳过邮件")
         raise StopItem("邮件列表不是按剩余时间升序，切换排序没成功，不领")
 
