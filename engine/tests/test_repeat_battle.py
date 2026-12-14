@@ -633,6 +633,45 @@ def test_live_claims_when_auto_finishes_between_battles(tmp_path, monkeypatch):
     assert sim.auto_starts == [(2, 160, 0)]  # 200 - 20 = 180 → 2 份
 
 
+def _auto_done_after_each_battle(sim):
+    """每打完一场手动，托管就跑完了（回到准备界面时要结算、看要不要重开）。"""
+    orig = sim._go
+
+    def go(target):
+        if target == "rb_clear":
+            sim.auto = "done"
+        orig(target)
+
+    sim._go = go
+
+
+def test_live_auto_leaves_limit_is_per_run(tmp_path, monkeypatch):
+    """CR06-1：「托管最多用几片叶子」是整次运行的合计。托管跑完重开时只用剩下的叶子，用完就不再用叶子开。"""
+    sim = RbSim("prep", auto="running", energy=40, start="ok", claim="ok", auto_start="ok")
+    _auto_done_after_each_battle(sim)
+    result = _run(sim, tmp_path, monkeypatch, dry_run=False, start_here=True, auto_leaves=1)
+    assert result.status is TaskStatus.SUCCEEDED, result.error
+    _assert_safe(sim)
+    # 40 行动力：第 1 场后托管完成 → 用 1 片叶子重开；第 2 场后托管完成 → 叶子额度用完、行动力 0，只结算不重开
+    assert sim.battles == 2 and sim.claims == 2
+    assert sim.auto_starts == [(1, 0, 1)] and sim.leaves == 290
+    rec = _history(tmp_path)[-1]
+    assert rec["leaves_spent"] == 1 and [a["action"] for a in rec["autos"]] == ["claimed", "started", "claimed"]
+
+
+def test_live_auto_max_units_is_per_run(tmp_path, monkeypatch):
+    """CR06-9：「托管最多几份」是整次运行的合计。开满后托管跑完只结算，不再重开。"""
+    sim = RbSim("prep", auto="running", energy=400, start="ok", claim="ok", auto_start="ok")
+    _auto_done_after_each_battle(sim)
+    result = _run(sim, tmp_path, monkeypatch, dry_run=False, start_here=True, auto_max_units=1, manual_runs=3)
+    assert result.status is TaskStatus.SUCCEEDED, result.error
+    _assert_safe(sim)
+    # 第 3 场后手动场数已满就停止，不再回准备界面结算
+    assert sim.battles == 3 and sim.claims == 2
+    assert sim.auto_starts == [(1, 80, 0)]  # 只在第 1 场后开了 1 份，第 2 场后只结算
+    assert sim.energy == 400 - 3 * 20 - 80
+
+
 def test_live_manual_only(tmp_path, monkeypatch):
     sim = RbSim("lobby", energy=100, start="ok", drop_energy=11)
     result = _run(sim, tmp_path, monkeypatch, dry_run=False, auto_battle=False, manual_runs=2)
@@ -749,6 +788,27 @@ def test_live_unknown_popup_after_start_stops(tmp_path, monkeypatch):
     assert result.status is TaskStatus.FAILED, result.error
     assert "认不出的弹窗" in result.error
     assert sim.screen == "secret_shop_buy_confirm" and sim.backs == 0
+
+
+def test_live_lobby_during_battle_stops_at_once(tmp_path, monkeypatch):
+    """CR06-7：战斗中断线、游戏重新加载回到大厅：立即停止并说明原因，不干等到 battle_timeout。"""
+    sim = RbSim("lobby", energy=100, start="ok", battle_shots=1000)
+    orig = sim.screenshot
+    shots = {"n": 0}
+
+    def screenshot():
+        if sim.screen == "rb_battle":
+            shots["n"] += 1
+            if shots["n"] == 3:  # 打了一会儿后断线，回到大厅
+                sim._go("rb_lobby_no_auto")
+        return orig()
+
+    sim.screenshot = screenshot
+    # 任务超时比 battle_timeout 短：等到 battle_timeout 才停的话任务会以超时结束
+    result = _run(sim, tmp_path, monkeypatch, timeout=20, dry_run=False, auto_battle=False, battle_timeout=60)
+    assert result.status is TaskStatus.FAILED, result.error
+    assert "回到了大厅" in result.error
+    assert sim.battles == 0 and _history(tmp_path)[-1]["battles"] == []
 
 
 def test_live_turns_on_auto_battle(tmp_path, monkeypatch):

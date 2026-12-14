@@ -14,6 +14,7 @@ export function ItemPicker({ field, value, onChange }: FieldRendererProps) {
   return (
     <div className="row-card flex-col items-stretch gap-3">
       <div className="font-bold">{field.label}</div>
+      {picked.size === 0 && <div className="text-xs text-bad">至少选一种要买的商品</div>}
       <div className="grid grid-cols-3 gap-3">
         {ITEMS.map((it) => {
           const on = picked.has(it.id);

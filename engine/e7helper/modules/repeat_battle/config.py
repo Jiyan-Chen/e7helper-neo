@@ -46,11 +46,13 @@ class RepeatBattleConfig(BaseModel):
     )
     auto_battle: bool = Field(True, description="结算完成的托管，并重开这一关", title="托管战斗")
     # 托管份数上限（B12a 用户意见放进表单）：普通难度 1 份打 4 次，异界 1 份打 1 次
+    # 两个上限都是这次运行的合计（FX-06 用户决定）：托管跑完重开时只用剩下的额度
     auto_max_units: int = Field(
-        0, ge=0, le=100, description="0 表示不限；普通难度 1 份打 4 次，异界 1 份打 1 次", title="托管最多几份",
+        0, ge=0, le=100, description="这次运行一共开几份，0 表示不限；普通难度 1 份打 4 次，异界 1 份打 1 次",
+        title="托管最多几份",
     )
     auto_leaves: int = Field(
-        0, ge=0, le=100, description="0 表示只用行动力或光谱核心", title="托管最多用几片叶子",
+        0, ge=0, le=100, description="这次运行一共用几片，0 表示只用行动力或光谱核心", title="托管最多用几片叶子",
     )
     manual: bool = Field(True, description="反复打这一关", title="手动刷关")
     manual_runs: int = Field(0, ge=0, description="0 表示打到行动力或光谱核心用完", title="手动最多打几场")

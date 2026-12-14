@@ -7,7 +7,9 @@ B12：连续几页没出选中的商品就停止，或者换一个世界频道�
   网络异常时内置的 network 弹窗会点「重试」重发请求，读数差照样能反映实际结果。
 - 读数差既不是 0 也不是预期值（例如重试导致扣了两次）时立即停止，任务记为失败并保存调试截图。
 - 购买/刷新确认框由本任务自己点确认；内置规则和本模块注册的弹窗规则在自动关闭时一律点「取消」。
-- 每页每个商品最多尝试 2 次；扣费没有发生算一次失败，连续失败 max_failures 次就停止。
+- 每页每个商品最多尝试 2 次，都没买成、它还在列表里就停止（不刷新把它刷掉）；
+  扣费没有发生算一次失败，连续失败 max_failures 次就停止。
+- 刷新没看到扣费时列表还是这一页：不重扫，再刷之前先重读顶栏，扣费晚到了就算作这次刷新成功。
 - dry_run（默认开启）只识别和决策，不点购买和刷新；probe_dialogs 时打开确认框核对内容后点取消。
 
 效率（B04 审核时优化）：不用整屏静止判定，而是等列表区域停稳；点确认后轮询顶栏读数，变了就继续；
@@ -110,6 +112,7 @@ class SecretShopModule(TaskModule):
         self._last_res: Resources | None = None  # 最近一次核对过的顶栏读数，作为下一次操作的「操作前」读数
         self._page_index = 0
         self._misses = 0  # 连续几页没出选中的商品
+        self._unconfirmed: Resources | None = None  # 上次点了刷新确认、但没看到扣费时的「操作前」读数
         self.targets = cfg.buy_targets()
         mode = "dry-run（不点购买和刷新）" if cfg.dry_run else "实跑"
         self.log.info("书签刷取：%s；买 %s；最多刷新 %d 次；连续 %s 次没出就停止，%s 次没出就换频道",
@@ -123,7 +126,9 @@ class SecretShopModule(TaskModule):
             while True:
                 self._scan_page()
                 self._after_page()
-                self._refresh()
+                while not self._refresh():
+                    # 没刷新成：列表还是这一页，不重扫（也不算又一页没出），等列表停稳后再刷
+                    self._settle_list()
                 self._page_index += 1
         except StopShop as e:
             self.run_stats.stop_reason = str(e)
@@ -154,7 +159,9 @@ class SecretShopModule(TaskModule):
     def _scan_page(self) -> None:
         self.run_stats.pages += 1
         self._seen: set[str] = set()
-        self._done: set[str] = set()  # 本页已买 / 已决定不买 / dry-run 已记下的商品
+        # 本页已买 / 已决定不买 / dry-run 已记下的目标，和每个目标试过几次。按匹配到的目标名记，
+        # 不按 OCR 名字（按图标认出的目标名字可能读不出，是空串）；一页里同一种目标只有一件
+        self._done: set[str] = set()
         self._attempts: dict[str, int] = {}
         self._hit = False  # 这一页出现了选中的商品（买没买到都算）
         self.log.info("第 %d 页", self._page_index)
@@ -180,33 +187,35 @@ class SecretShopModule(TaskModule):
                     self.log.info("  %s", it)
                     if (t := page.near_miss(it.name, targets)) is not None:
                         self.log.warning("  「%s」和目标「%s」很像但没匹配上，可能是 OCR 认错了字", it.name, t.name)
-            matched = [it for it in items if page.match_target(it, targets) is not None]
+            matched = [(it, t) for it in items if (t := page.match_target(it, targets)) is not None]
             self._hit = self._hit or bool(matched)
-            todo = [it for it in matched if it.name not in self._done]
+            todo = [(it, t) for it, t in matched if t.name not in self._done]
             if not todo:
                 return
-            self._handle_target(todo[0])
+            self._handle_target(*todo[0])
         self.log.warning("本屏处理次数超过上限，跳过")
 
-    def _handle_target(self, item: ShopItem) -> None:
+    def _handle_target(self, item: ShopItem, target: Target) -> None:
         cfg: SecretShopConfig = self.config
+        key = target.name
+        if self._attempts.get(key, 0) >= MAX_ATTEMPTS:
+            # 试了几次都没买成、它还在列表里（没售出）：停下来，不要刷新把它刷掉
+            raise StopShop(f"{key} 试了 {MAX_ATTEMPTS} 次都没买成，请手动购买")
         res = self._last_res
         decision = page.decide(item, self.targets, res.gold, cfg.gold_floor)
         self.log.info("  决策：%s", decision)
         if not decision.buy:
-            self._done.add(item.name)
+            self._done.add(key)
             return
         if cfg.dry_run:
-            self._done.add(item.name)
-            self.run_stats.would_buy.append(stats.Purchase(item.name, item.price, self._page_index))
+            self._done.add(key)
+            self.run_stats.would_buy.append(stats.Purchase(key, item.price, self._page_index))
             if cfg.probe_dialogs:
                 self._probe_buy(item, decision.target)
             return
-        self._attempts[item.name] = n = self._attempts.get(item.name, 0) + 1
-        if n >= MAX_ATTEMPTS:
-            self._done.add(item.name)
+        self._attempts[key] = self._attempts.get(key, 0) + 1
         if self._buy(item, decision.target, res):
-            self._done.add(item.name)
+            self._done.add(key)
 
     def _open_buy_dialog(self, item: ShopItem, target: Target) -> page.BuyDialog | None:
         """点「购买」打开确认框并核对内容；不符时点取消，返回 None。"""
@@ -247,7 +256,7 @@ class SecretShopModule(TaskModule):
         spent, after = self._verify(lambda r: before.gold - r.gold, item.price)
         if spent == item.price:
             self.run_stats.gold_spent += spent
-            self.run_stats.purchases.append(stats.Purchase(item.name, item.price, self._page_index))
+            self.run_stats.purchases.append(stats.Purchase(target.name, item.price, self._page_index))
             self.log.info("  ✔ 买到 %s，金币 %s → %s", item.name, f"{before.gold:,}", f"{after.gold:,}")
             self._ok()
             return True
@@ -293,9 +302,12 @@ class SecretShopModule(TaskModule):
 
     # ------------------------------------------------------------ 刷新
 
-    def _refresh(self) -> None:
+    def _refresh(self) -> bool:
+        """刷新一次。返回列表换没换：False 表示没刷新成，列表还是这一页。"""
         cfg: SecretShopConfig = self.config
         r = self.run_stats
+        if self._unconfirmed is not None and self._late_refresh():
+            return True
         if r.refreshes >= cfg.max_refreshes:
             raise StopShop(f"达到最多刷新次数 {cfg.max_refreshes}")
         ctl = self.ctl
@@ -321,24 +333,46 @@ class SecretShopModule(TaskModule):
 
         state = self._open_refresh_dialog()
         if state is None:
-            return
+            return False
         self.log.info("确认刷新（第 %d 次，消耗 %d 天空石）", r.refreshes + 1, cost)
         ctl.tap_match(state.matches["dialog/confirm"], ref="dialog/confirm", delay=False)
         spent, after = self._verify(lambda x: before.skystone - x.skystone, cost)
         if spent == cost:
-            r.refreshes += 1
-            r.skystone_spent += spent
-            self._scrolled = False  # 游戏刷新后列表自动回到顶部
-            self.log.info("✔ 刷新成功（%d/%d），天空石 %d → %d", r.refreshes, cfg.max_refreshes,
-                          before.skystone, after.skystone)
-            self._ok()
-            return
+            self._refreshed(before, after)
+            return True
         if spent == 0:
+            self._unconfirmed = before  # 扣费可能晚到：再刷之前先核对一次
             self._fail("刷新后天空石没有变化")
-            self._page_index -= 1  # 列表没变，下一轮还是这一页
-            return
+            return False
         r.skystone_spent += spent
         raise ShopAnomaly(f"刷新后天空石减少 {spent}，预期 {cost}（{before} → {after}）")
+
+    def _late_refresh(self) -> bool:
+        """上次点了刷新确认、但等不到扣费：再刷之前（列表已停稳）重读顶栏。
+        天空石已经少了一次刷新的量，说明上次刷新晚到了，算作刷新成功（列表已换），返回 True；
+        没变返回 False，照常再刷；其他差值立即停止。"""
+        cfg: SecretShopConfig = self.config
+        before, self._unconfirmed = self._unconfirmed, None
+        after = self._resources()
+        spent = before.skystone - after.skystone
+        if spent == 0:
+            return False
+        if spent != cfg.refresh_cost:
+            self.run_stats.skystone_spent += spent
+            raise ShopAnomaly(f"上次刷新后天空石减少 {spent}，预期 {cfg.refresh_cost}（{before} → {after}）")
+        self.log.warning("上次刷新的扣费晚到了，算作刷新成功")
+        self._refreshed(before, after)
+        return True
+
+    def _refreshed(self, before: Resources, after: Resources) -> None:
+        cfg: SecretShopConfig = self.config
+        r = self.run_stats
+        r.refreshes += 1
+        r.skystone_spent += before.skystone - after.skystone
+        self._scrolled = False  # 游戏刷新后列表自动回到顶部
+        self.log.info("✔ 刷新成功（%d/%d），天空石 %d → %d", r.refreshes, cfg.max_refreshes,
+                      before.skystone, after.skystone)
+        self._ok()
 
     def _open_refresh_dialog(self) -> SceneState | None:
         ctl = self.ctl

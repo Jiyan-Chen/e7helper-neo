@@ -84,6 +84,13 @@ class SecretShopConfig(BaseModel):
             data.pop("skystone_budget")
         return data
 
+    @model_validator(mode="after")
+    def _need_targets(self) -> SecretShopConfig:
+        """一种商品都没选时不能启动（否则只会白白刷满刷新次数）。"""
+        if not self.buy_targets():
+            raise ValueError("至少选一种要买的商品")
+        return self
+
     def buy_targets(self) -> list[Target]:
         if self.targets is not None:
             return self.targets
