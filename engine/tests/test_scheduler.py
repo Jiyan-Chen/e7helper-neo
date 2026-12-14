@@ -543,14 +543,26 @@ def test_trigger_change_counts_from_edit_time(env):
     sched.tick()
     assert not engine.busy and len(engine.task_history()) == 1
 
-    sched.update(sid, {"trigger": {"type": "interval", "minutes": 10}})
-    clock.advance(minutes=5)
+
+
+def test_interval_change_after_run(env):
+    """interval 改小：新时间已经过了就从修改时算（不补跑）；还没到就照常从上次结束算。"""
+    engine, sched, clock, events = env
+    sid = sched.create(_spec(trigger={"type": "interval", "minutes": 60}))["id"]
+    sched.tick()
+    _settle(engine, sched, sid)
+    _wait_finished(events, sid, 1)
+    st = sched.schedules[sid].state
+    ended = st.last_attempt
+    clock.advance(minutes=25)
+    sched.update(sid, {"trigger": {"type": "interval", "minutes": 30}})
+    assert st.next_run == ended + timedelta(minutes=30)  # 还没到：不推迟
+    clock.advance(minutes=1)
+    sched.update(sid, {"trigger": {"type": "interval", "minutes": 20}})  # 上次结束 +20 已经过了
+    assert st.last_attempt > ended + timedelta(minutes=25)  # 起点挪到了修改的时刻
+    assert st.next_run == st.last_attempt + timedelta(minutes=20) > clock()
     sched.tick()
     assert not engine.busy and len(engine.task_history()) == 1
-    clock.advance(minutes=6)
-    sched.tick()  # 修改后满 10 分钟才跑
-    _settle(engine, sched, sid)
-    assert len(engine.task_history()) == 2
 
 
 def test_start_failure_count_is_saved(env, monkeypatch):

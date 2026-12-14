@@ -9,7 +9,8 @@
 
 规则：
 - 服务没开的时候错过的时刻，启动后只补跑一次（下一次从这次运行算起）。
-- 改了触发方式（时刻、间隔……）：下一次从修改的那一刻往后算，不补跑新设置下已经错过的时刻。
+- 改了每日时刻或间隔：按新设置算出的下次时间如果已经过了，就从修改的那一刻往后算，不补跑这个错过的时刻；
+  还没到的照常按上次结束算（例如 10:00 结束、10:25 把 60 分钟改成 30 分钟，10:30 跑）。
 - 到点时有任务在跑：`on_busy="queue"`（默认）排队，空闲后按入队先后启动；排队超过 max_wait_minutes 就放弃这一次。
   `on_busy="skip"` 直接跳过。每条计划最多排一个。
 - 到点（或排队轮到）时设备没连上、或者连接已失效（MuMu 被关掉或重启）：先试着连一次，连不上就跳过，不计失败。
@@ -238,7 +239,7 @@ class Scheduler:
                 s.state.failures = 0
             s.state.queued_since = None  # 改过的计划不再按旧的排队，按新的 next_run 来
             now = self.clock()
-            if trigger_changed:
+            if trigger_changed and self._missed_by_edit(s, now):
                 # 从修改的那一刻往后算：例如每日 10:00 改成 18:00，不会因为「昨天 18:00 错过了」立刻补跑
                 s.state.last_attempt = now
             self._refresh(now)
@@ -311,6 +312,13 @@ class Scheduler:
             gap = timedelta(minutes=t.min_interval_minutes * (2 ** min(st.failures, 4)))
             due = max(due, st.last_attempt + gap)
         return due
+
+    def _missed_by_edit(self, s: Schedule, now: datetime) -> bool:
+        """改了每日时刻 / 间隔后，按新设置算出的下次时间已经过了（新建后还没跑过的 interval 除外：它本来就该立即跑）。"""
+        if s.trigger.type == "daily" or (s.trigger.type == "interval" and s.state.last_attempt is not None):
+            due = self._next_run(s, now)
+            return due is not None and due <= now
+        return False
 
     def _refresh(self, now: datetime) -> None:
         for s in self.schedules.values():
