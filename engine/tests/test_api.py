@@ -10,8 +10,9 @@ from fastapi import APIRouter
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from e7helper.api import create_app
+from e7helper.api import Scheduler, create_app
 from e7helper.api.auth import host_name
+from e7helper.core.events import Topic
 from e7helper.core.scene import default_detector
 from e7helper.modules import ModuleRegistryError, TaskModule, discover
 
@@ -226,6 +227,67 @@ def test_device_connect_failure(tmp_path, detector):
         assert r.json()["error"]["code"] == "no_device" and "MuMu 没开" in r.json()["error"]["message"]
         assert c.get("/api/device").json() == {"connected": False, "error": "MuMu 没开", "index": None}
         assert c.post("/api/tasks", json={"module": "quick"}).status_code == 503
+
+
+def test_device_lost_is_reported_dropped_and_reconnected(client, engine):
+    """MuMu 被关掉或重启：状态如实报断开；截图失败后断开并发 device 事件；点连接重建。"""
+    events = []
+    engine.bus.subscribe(Topic.DEVICE, lambda e: events.append(e.data))
+    old = engine.sims[0]
+
+    def dead():
+        old.lost = True
+        raise OSError("IPC 失效")
+
+    old.screenshot = dead
+    assert client.get("/api/device").json()["connected"] is True  # 还没发现
+    assert client.get("/api/device/screenshot").status_code == 503
+    assert engine.runtime is None
+    d = client.get("/api/device").json()
+    assert d["connected"] is False and "重新连接" in d["error"]
+    wait_for(lambda: any(not e["connected"] for e in events))
+    assert client.post("/api/device/connect", json={}).json()["connected"] is True
+    assert len(engine.sims) == 2 and engine.device is engine.sims[1]
+
+
+def test_connect_probes_and_rebuilds_lost_device(client, engine):
+    old = engine.sims[0]
+
+    def probe():
+        old.lost = True  # 实例被重启过，旧连接探测失败
+        return False
+
+    old.probe = probe
+    assert client.post("/api/device/connect", json={}).json()["connected"] is True
+    assert len(engine.sims) == 2 and engine.device is engine.sims[1]
+
+
+def test_lost_during_task_disconnects_after_it_ends(client, engine):
+    old = engine.sims[0]
+    assert client.post("/api/tasks", json={"module": "slow"}).status_code == 202
+    old.lost = True  # 任务还在跑（假设备照样出图），连接已失效
+    assert client.get("/api/device").json()["connected"] is False  # 任务没结束也如实报断开
+    assert engine.runtime is not None  # 有任务时不断开
+    client.post("/api/tasks/stop")
+    engine.wait_task(5)
+    wait_for(lambda: engine.runtime is None)  # 任务结束后断开
+    assert client.post("/api/device/connect", json={}).json()["connected"] is True
+
+
+def test_stop_route_also_clears_schedule_queue(engine):
+    sched = Scheduler(engine)
+    with _client(engine, scheduler=sched) as c:
+        wait_for(lambda: engine.runtime is not None)
+        assert c.post("/api/tasks", json={"module": "slow"}).status_code == 202
+        sid = c.post("/api/schedules", json={"module": "quick", "trigger": {"type": "interval", "minutes": 30}}).json()["id"]
+        sched.tick()
+        assert sched.schedules[sid].state.queued_since is not None
+        assert c.post("/api/tasks/stop").json() == {"stopped": True}
+        engine.wait_task(5)
+        sched.tick()
+        st = sched.schedules[sid].state
+        assert not engine.busy and st.queued_since is None and "急停" in st.last_skip
+        assert [r["module"] for r in engine.task_history()] == ["slow"]
 
 
 def test_disconnect_refused_while_task_running(client):

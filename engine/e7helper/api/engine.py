@@ -36,6 +36,8 @@ LOG_LEVELS = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40, "CRITICAL": 5
 
 DeviceFactory = Callable[[int | None], Device]
 
+LOST_MESSAGE = "设备连接已断开（MuMu 被关掉或重启了），请重新连接"
+
 
 class ApiError(Exception):
     """带 HTTP 状态码和错误码的异常；路由和 WebSocket 都按它回复错误。"""
@@ -186,17 +188,22 @@ class Engine:
     # ------------------------------------------------------------ 设备
 
     def connect(self, index: int | None = None) -> dict:
-        """连接设备并建 Runtime。已连接且序号相同时直接返回；序号不同则在空闲时重连。"""
+        """连接设备并建 Runtime。已连接且序号相同时直接返回；序号不同、或者旧连接已失效，就在空闲时重连。"""
         with self._lock:
             if self._closed:
                 raise ApiError(503, "closed", "服务正在关闭")
             want = index if index is not None else self.index
             if self.runtime is not None:
-                current = getattr(getattr(self.device, "info", None), "index", None)
-                if index is None or current is None or current == index:
-                    return self.device_info()
-                self._require_idle("切换实例")
-                self._close_device()
+                if self._device_lost(probe=True):
+                    self._require_idle("重新连接")
+                    log.info("旧的设备连接已失效，重新连接")
+                    self._close_device()
+                else:
+                    current = getattr(getattr(self.device, "info", None), "index", None)
+                    if index is None or current is None or current == index:
+                        return self.device_info()
+                    self._require_idle("切换实例")
+                    self._close_device()
             try:
                 device = self.device_factory(want)
             except Exception as e:  # noqa: BLE001 —— 任何连接错误都报给前端
@@ -239,10 +246,44 @@ class Engine:
         self.runtime = None
         self.device = None
 
-    def device_info(self) -> dict:
+    def _device_lost(self, probe: bool = False) -> bool:
+        """设备连接是否已失效（MuMu 被关掉或重启）。probe=True 时先快速探测一次。"""
         dev = self.device
         if dev is None:
-            return {"connected": False, "error": self.device_error, "index": self.index}
+            return False
+        if probe:
+            try:
+                dev.probe()
+            except Exception:  # noqa: BLE001 —— 探测本身出错不影响判断
+                log.exception("探测设备出错")
+        return dev.lost
+
+    def _drop_lost(self) -> bool:
+        """设备已失效、而且没有任务在跑时断开它，状态改成「已断开」并通知 GUI。返回是否断开了。"""
+        with self._lock:
+            if self.runtime is None or self._running is not None or not self._device_lost():
+                return False
+            log.warning("设备连接已失效，已断开：%s", self.device.name)
+            self._close_device()
+            self.device_error = LOST_MESSAGE
+            self._publish_device()
+            return True
+
+    def device_ready(self) -> bool:
+        """设备连着而且探测下来还有效（调度器开始任务前用）。失效时顺手断开。"""
+        if self.runtime is None:
+            return False
+        if self._device_lost(probe=True):
+            self._drop_lost()
+            return False
+        return True
+
+    def device_info(self) -> dict:
+        dev = self.device
+        if dev is None or dev.lost:
+            # 失效但还没断开（任务还在跑）时也如实报断开
+            error = self.device_error if dev is None else LOST_MESSAGE
+            return {"connected": False, "error": error, "index": self.index}
         info = getattr(dev, "info", None)
         return {
             "connected": True,
@@ -279,14 +320,18 @@ class Engine:
         rt = self.runtime
         if rt is None:
             raise ApiError(503, "no_device", "设备未连接")
+        if self._device_lost():
+            self._drop_lost()
+            raise ApiError(503, "no_device", LOST_MESSAGE)
         return rt
 
     def screenshot(self) -> np.ndarray:
-        """只读截图（和任务共用设备锁）。设备掉线（例如 MuMu 被关）时报 503 device_error。"""
+        """只读截图（和任务共用设备锁）。设备掉线（例如 MuMu 被关）时报 503 device_error，并在空闲时断开失效的设备。"""
         rt = self._require_runtime()
         try:
             return rt.device.screenshot()
         except Exception as e:  # noqa: BLE001
+            self._drop_lost()
             raise ApiError(503, "device_error", f"截图失败：{e}") from e
 
     def detect_scene(self) -> dict:
@@ -419,6 +464,7 @@ class Engine:
                 f.write(json.dumps(record.to_dict(), ensure_ascii=False) + "\n")
         except OSError:
             log.exception("写任务记录失败")
+        self._drop_lost()  # 任务因为设备失效而失败：现在空闲了，断开它
         self.bus.publish(Topic.STATS, {"module": record.module, "task": record.id})
         for cb in running.on_done:
             try:

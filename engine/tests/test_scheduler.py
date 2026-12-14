@@ -435,6 +435,109 @@ def test_scheduler_thread_runs(env):
     sched.stop()
 
 
+# ---------------------------------------------------------------- 设备掉线 / 急停 / 排队修改（FX-04）
+
+
+def _restart_mumu(sim):
+    """模拟 MuMu 实例被重启：旧设备下次探测时发现连接已失效。"""
+
+    def probe():
+        sim.lost = True
+        return False
+
+    sim.probe = probe
+
+
+def test_lost_device_reconnects_before_scheduled_run(env):
+    engine, sched, clock, _ = env
+    old = engine.sims[0]
+    _restart_mumu(old)
+    sid = sched.create(_spec())["id"]
+    sched.tick()
+    _settle(engine, sched, sid)
+    st = sched.schedules[sid].state
+    assert len(engine.sims) == 2 and engine.device is engine.sims[1]  # 在新连接上跑
+    assert st.last_status == "succeeded" and st.failures == 0
+    assert old.screenshots == 0
+
+
+def test_run_now_reconnects_lost_device(env):
+    engine, sched, clock, _ = env
+    _restart_mumu(engine.sims[0])
+    sid = sched.create(_spec(trigger={"type": "daily", "at": "03:05"}))["id"]
+    sched.run_now(sid)
+    _settle(engine, sched, sid)
+    assert len(engine.sims) == 2 and sched.schedules[sid].state.last_status == "succeeded"
+
+
+def test_queued_run_on_lost_device_reconnects_or_skips(env):
+    engine, sched, clock, events = env
+    engine.start_task("slow", {"seconds": 30})
+    a = sched.create(_spec(name="a"))["id"]
+    sched.tick()
+    assert sched.schedules[a].state.queued_since is not None
+    engine.stop_task()
+    engine.wait_task(5)
+    _restart_mumu(engine.sims[0])
+
+    def refuse(index):
+        raise RuntimeError("MuMu 没开")
+
+    engine.device_factory = refuse
+    sched.tick()  # 排队轮到：旧连接失效、重连失败 → 跳过，不计失败
+    st = sched.schedules[a].state
+    assert "MuMu 没开" in st.last_skip and st.failures == 0 and st.queued_since is None
+    assert engine.runtime is None and not engine.device_info()["connected"]
+
+
+def test_emergency_stop_clears_queue(env):
+    engine, sched, clock, events = env
+    engine.start_task("slow", {"seconds": 30})
+    sid = sched.create(_spec())["id"]
+    sched.tick()
+    assert sched.schedules[sid].state.queued_since is not None
+    assert sched.emergency_stop() is True
+    st = sched.schedules[sid].state
+    assert st.queued_since is None and "急停" in st.last_skip and st.failures == 0
+    assert st.next_run == st.last_attempt + timedelta(minutes=30)  # 等下次触发时间
+    engine.wait_task(5)
+    sched.tick()
+    assert not engine.busy and [r["module"] for r in engine.task_history()] == ["slow"]
+
+
+def test_update_cancels_queue_and_uses_new_next_run(env):
+    engine, sched, clock, events = env
+    sid = sched.create(_spec(trigger={"type": "interval", "minutes": 30}))["id"]
+    sched.tick()
+    _settle(engine, sched, sid)
+    _wait_finished(events, sid, 1)
+    clock.advance(minutes=31)
+    engine.start_task("slow", {"seconds": 30})
+    sched.tick()
+    assert sched.schedules[sid].state.queued_since is not None
+    sched.update(sid, {"trigger": {"type": "interval", "minutes": 120}})
+    st = sched.schedules[sid].state
+    assert st.queued_since is None and st.next_run == st.last_attempt + timedelta(minutes=120)
+    engine.stop_task()
+    engine.wait_task(5)
+    sched.tick()
+    assert not engine.busy and len(engine.task_history()) == 2  # 第一次 + slow，改过的计划没有开跑
+
+
+def test_start_failure_count_is_saved(env, monkeypatch):
+    engine, sched, clock, _ = env
+
+    def broken(*a, **kw):
+        raise ApiError(500, "start_failed", "启动 quick 失败：缺模板")
+
+    monkeypatch.setattr(engine, "start_task", broken)
+    sid = sched.create(_spec())["id"]
+    sched.tick()
+    assert sched.schedules[sid].state.failures == 1
+    again = Scheduler(engine, clock=clock)  # 引擎重启后读同一份文件
+    assert again.schedules[sid].state.failures == 1
+
+
 # ---------------------------------------------------------------- daily 的计时 / 下次时间
 
 
