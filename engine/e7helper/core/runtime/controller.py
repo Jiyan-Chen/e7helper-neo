@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import random
 import threading
@@ -360,6 +361,12 @@ class Controller:
 
     # ------------------------------------------------------------ 输入（基准坐标）
 
+    def _input_lock(self):
+        """设备锁（SharedDevice.lock，可重入）。急停检查和实际输入放在同一把锁里：
+        帧泵截图占着锁时按下急停，任务拿到锁后先检查，不会再多点一次。裸设备没有锁时不加锁。"""
+        lock = getattr(self.device, "lock", None)
+        return lock if lock is not None else contextlib.nullcontext()
+
     def tap(self, x: float, y: float, *, jitter: float | None = None, delay: bool = True) -> tuple[int, int]:
         """点击基准坐标 (x, y)，带小幅随机抖动；返回实际点击的基准坐标。"""
         bx, by = self.humanize.jitter(x, y, self.rng, jitter)
@@ -392,10 +399,11 @@ class Controller:
         return m
 
     def _tap_base(self, bx: int, by: int, delay: bool) -> None:
-        self.check()
         dx, dy = self.scaler.to_device(bx, by)
         self.log.debug("tap (%d, %d) → 设备 (%d, %d)", bx, by, dx, dy)
-        self.device.tap(dx, dy, self.humanize.press_time(self.rng))
+        with self._input_lock():
+            self.check()
+            self.device.tap(dx, dy, self.humanize.press_time(self.rng))
         if delay:
             self.sleep(self.humanize.delay_time(self.rng))
 
@@ -405,22 +413,25 @@ class Controller:
         p1 = h.jitter(x1, y1, self.rng, h.swipe_jitter_px)
         p2 = h.jitter(x2, y2, self.rng, h.swipe_jitter_px)
         dur = duration * self.rng.uniform(*h.swipe_stretch)
-        self.check()
         s = self.scaler
-        self.device.swipe(*s.to_device(*p1), *s.to_device(*p2), dur)
+        with self._input_lock():
+            self.check()
+            self.device.swipe(*s.to_device(*p1), *s.to_device(*p2), dur)
         if delay:
             self.sleep(h.delay_time(self.rng))
 
     def back(self, *, delay: bool = True) -> None:
         """Android 返回键。"""
-        self.check()
-        self.device.back()
+        with self._input_lock():
+            self.check()
+            self.device.back()
         if delay:
             self.sleep(self.humanize.delay_time(self.rng))
 
     def input_text(self, text: str, *, delay: bool = True) -> None:
         """往当前获得焦点的输入框里打字（先点输入框）。"""
-        self.check()
-        self.device.input_text(text)
+        with self._input_lock():
+            self.check()
+            self.device.input_text(text)
         if delay:
             self.sleep(self.humanize.delay_time(self.rng))

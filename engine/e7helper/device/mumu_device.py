@@ -69,7 +69,14 @@ class MuMuDevice(Device):
 
     def _detect_resolution(self) -> tuple[int, int]:
         if self.ipc:
-            return self.ipc.size()
+            try:
+                return self.ipc.size()
+            except NemuIpcError as e:
+                # 实例刚启动时显示可能还没就绪：先断开 IPC（不泄漏句柄），AUTO 模式下改用 adb
+                self.close()
+                if self.backend is Backend.IPC or self.adb is None:
+                    raise
+                log.warning("IPC 获取分辨率失败，改用 adb：%s", e)
         h, w = self.adb.screenshot().shape[:2]
         return w, h
 
