@@ -359,7 +359,7 @@ def test_prob_batch_matches_single():
     rows_b[1, :1] = [names.index("c1153")]
     g = ("legend", "champion")
     speeds = ({"h2": 310.0}, None)
-    got = calc.prob_batch(rows_a, rows_b, names, g, speeds)
+    got = calc.prob_batch(rows_a, rows_b, names, g, speeds, exclude=np.concatenate([rows_a, rows_b], axis=1))
     for r in range(30):
         a = [Unit("F", names[i], None, speeds[0].get(names[i])) for i in rows_a[r] if i]
         b = [Unit("S", names[i]) for i in rows_b[r] if i]
@@ -455,7 +455,8 @@ def _rows(names, teams):
 @pytest.mark.parametrize("opts", [{}, speed.FAST], ids=["default", "fast"])
 def test_fill_cap_matches_explicit(opts):
     """占位里的赫尔赛蒂按她明确在场算：权重 100% 给她 = 把她明确放进阵容；一般的权重 = 第 4 手逐个明确放进去再按
-    权重加权（先动概率对一方的生存函数是线性的）。含开局加行动条的智武、填了速度的英雄，单条和批量都一样。"""
+    权重加权（先动概率对一方的生存函数是线性的；已在阵容里的英雄不会再进占位，去掉后归一）。含开局加行动条的智武、
+    填了速度的英雄，单条和批量都一样。"""
     t = _calc_table()
     names = [None, None, *sorted(t.hists)]
     base = [{"h1": 3, "top": 1}, {"h2": 1, "h5": 1}, {"h4": 2, "c1153": 1}]
@@ -467,7 +468,6 @@ def test_fill_cap_matches_explicit(opts):
         for w3 in ({"c1153": 1}, {"h1": 3, "top": 2, "c1133": 1, "c1153": 1}):
             calc = speed.FirstCalc(t, slot_weights=[*base, w3, {"h0": 1}], **opts)
             assert calc.fill_cap == "c1153"
-            tot = sum(w3.values())
             for flip in (False, True):  # 她在 a 方 / b 方的占位里
                 gg = g[::-1] if flip else g
 
@@ -478,37 +478,67 @@ def test_fill_cap_matches_explicit(opts):
 
                 def batch(mine, theirs):
                     ra, rb = _rows(names, mine), _rows(names, theirs)
-                    return (calc.prob_batch(rb, ra, names, gg, (None, spd)) if flip
-                            else calc.prob_batch(ra, rb, names, gg, (spd, None)))
+                    gone = np.concatenate([ra, rb], axis=1)
+                    return (calc.prob_batch(rb, ra, names, gg, (None, spd), exclude=gone) if flip
+                            else calc.prob_batch(ra, rb, names, gg, (spd, None), exclude=gone))
 
                 mine, theirs = [m for m, _ in cases], [s for _, s in cases]
                 single = [prob(m, s) for m, s in cases]
-                want = [sum(x / tot * prob(m + [c], s) for c, x in w3.items()) for m, s in cases]
+                want = []
+                for m, s in cases:
+                    left = {c: x for c, x in w3.items() if c not in m + s}
+                    want.append(sum(x / sum(left.values()) * prob(m + [c], s) for c, x in left.items()))
                 assert np.allclose(single, want, atol=1e-9), (g, w3, flip)
                 got = batch(mine, theirs)
-                want_batch = sum(x / tot * batch([m + [c] for m in mine], theirs) for c, x in w3.items())
-                assert np.allclose(got, want_batch, atol=tol) and np.allclose(got, single, atol=tol), (g, w3, flip)
+                assert np.allclose(got, want, atol=tol) and np.allclose(got, single, atol=tol), (g, w3, flip)
 
 
-def test_fill_cap_unchanged_without_her():
-    """占位里没有限速英雄、或者她被预禁了时，结果和修改前的公式一样（单条、批量，两档精度）。"""
+def _drop(weights, gone):
+    return [{c: x for c, x in w.items() if c not in gone} for w in weights]
+
+
+@pytest.mark.parametrize("opts", [{}, speed.FAST], ids=["default", "fast"])
+def test_fill_skips_prebanned_and_picked(opts):
+    """CR05-2：占位去掉预禁的和双方已选的英雄再归一 = 把它们从每手的权重里删掉、按修改前的公式算（单条、批量）。
+    赫尔赛蒂被预禁时同样：占位里不再有她，也不走限速的分支。"""
     t = _calc_table()
     names = [None, None, *sorted(t.hists)]
-    plain = [{"h1": 3, "top": 1}, {"h2": 1, "c1133": 1}, {"h4": 2, "h9": 1}, {"h3": 1, "top": 2}, {"h0": 1}]
+    plain = [{"h1": 3, "c1133": 2, "top": 1}, {"h2": 1, "c1133": 1, "h6": 1}, {"h4": 2, "h9": 1, "top": 1},
+             {"h3": 1, "top": 2}, {"h0": 1}]
     with_her = [{**w, "c1153": 1} for w in plain]
-    teams = [(["h0"], ["h1", "h2"]), (["c1133", "h3", "h6"], []), ([], ["top"]), (["h7", "top", "h9", "h5"], ["h8"])]
+    cases = [(["h0"], ["h1", "h2"], ["c1133"]), (["c1133", "h3"], [], []), ([], ["top"], ["h4"]),
+             (["h7", "top", "h9", "h5"], ["h8"], ["c1133", "h2"]), ([], [], ["top", "h1"])]
     g = ("legend", "champion")
-    ra, rb = _rows(names, [m for m, _ in teams]), _rows(names, [s for _, s in teams])
-    for opts in ({}, speed.FAST):
-        calc = speed.FirstCalc(t, slot_weights=plain, **opts)
-        banned = speed.FirstCalc(t, slot_weights=with_her, **opts)
-        assert calc.fill_cap is None and banned.fill_cap == "c1153"
-        units = [([Unit("F", c) for c in m], [Unit("S", c) for c in s]) for m, s in teams]
-        want = [_plain_prob(calc, a, b, g, plain) for a, b in units]
-        want_her = [_plain_prob(banned, a, b, g, with_her) for a, b in units]
-        assert np.allclose([calc.prob(a, b, g) for a, b in units], want, atol=1e-12)
-        assert np.allclose([banned.prob(a, b, g, exclude=["c1153"]) for a, b in units], want_her, atol=1e-12)  # 被预禁了
-        tol = 1e-12 if not opts else 1e-5
-        assert np.allclose(calc.prob_batch(ra, rb, names, g), want, atol=tol)
-        assert np.allclose(banned.prob_batch(ra, rb, names, g, fill_cap=np.zeros(len(teams), dtype=bool)), want_her,
-                           atol=tol)
+    tol = 1e-12 if not opts else 1e-5
+    ra, rb = _rows(names, [m for m, _, _ in cases]), _rows(names, [s for _, s, _ in cases])
+    for weights, extra in ((plain, []), (with_her, ["c1153"])):  # 第二组：她也被预禁了
+        calc = speed.FirstCalc(t, slot_weights=weights, **opts)
+        assert calc.fill_cap == ("c1153" if extra else None)
+        units = [([Unit("F", c) for c in m], [Unit("S", c) for c in s]) for m, s, _ in cases]
+        bans = [pb + extra for _, _, pb in cases]
+        gone = [set(m + s + pb) for (m, s, _), pb in zip(cases, bans)]
+        want = [_plain_prob(calc, a, b, g, _drop(weights, x)) for (a, b), x in zip(units, gone)]
+        old = [_plain_prob(calc, a, b, g, _drop(weights, extra)) for a, b in units]  # 修改前：只去掉预禁的她
+        assert max(abs(w - o) for w, o in zip(want, old)) > 0.01  # 这组例子能区分新旧
+        assert np.allclose([calc.prob(a, b, g, exclude=pb) for (a, b), pb in zip(units, bans)], want, atol=1e-12)
+        ex = np.concatenate([ra, rb, _rows(names, bans)], axis=1)
+        assert np.allclose(calc.prob_batch(ra, rb, names, g, exclude=ex), want, atol=tol)
+
+
+@pytest.mark.parametrize("opts", [{}, speed.FAST], ids=["default", "fast"])
+def test_fill_cap_picked_leaves_placeholders(opts):
+    """CR05-2：赫尔赛蒂已被一方选走，两方的占位里都不再有她（= 用删掉她的权重算；她在场的限速照旧）。"""
+    t = _calc_table()
+    names = [None, None, *sorted(t.hists)]
+    with_her = [{"h1": 3, "c1153": 2}, {"h2": 1, "c1153": 3}, {"h4": 2, "c1153": 2}, {"h3": 1, "c1153": 2}, {"h0": 1}]
+    calc = speed.FirstCalc(t, slot_weights=with_her, **opts)
+    ref = speed.FirstCalc(t, slot_weights=_drop(with_her, {"c1153"}), **opts)
+    assert calc.fill_cap == "c1153" and ref.fill_cap is None
+    cases = [(["c1153"], ["h1"]), (["h5", "c1153"], []), ([], ["c1153", "top"])]
+    g = ("legend", "legend")
+    tol = 1e-12 if not opts else 1e-5
+    units = [([Unit("F", c) for c in m], [Unit("S", c) for c in s]) for m, s in cases]
+    want = [ref.prob(a, b, g) for a, b in units]
+    assert np.allclose([calc.prob(a, b, g) for a, b in units], want, atol=1e-12)
+    ra, rb = _rows(names, [m for m, _ in cases]), _rows(names, [s for _, s in cases])
+    assert np.allclose(calc.prob_batch(ra, rb, names, g, exclude=np.concatenate([ra, rb], axis=1)), want, atol=tol)

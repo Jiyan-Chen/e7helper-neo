@@ -270,6 +270,22 @@ def _integrate(log_a: np.ndarray, log_b: np.ndarray) -> np.ndarray:
     return np.einsum("bk,bk->b", da, mb).astype(np.float64)
 
 
+@dataclass
+class _Excl:
+    """`FirstCalc._excluded` 的结果：一批阵容各自不会出现在占位里的英雄（下标都是 u 里的位置）。每行都有的
+    （预禁、当前局面已选的）单独放，每手只算一次；每行另外的（搜索里往下填的）逐行算。"""
+    u: np.ndarray  # 用到的 codes 下标
+    common: np.ndarray  # 每行都有的
+    wc: np.ndarray  # [TEAM, len(common)] 它们在每手占位里的权重
+    var: np.ndarray  # [B, V] 每行另外的（不够 V 名的位置权重是 0）
+    wv: np.ndarray  # [TEAM, B, V]
+    x: np.ndarray  # [TEAM, B] 每手被去掉的权重（共同的 + 另外的）
+    her: np.ndarray  # [B] `fill_cap` 在不在里面
+
+    def take(self, rows) -> _Excl:
+        return _Excl(self.u, self.common, self.wc, self.var[rows], self.wv[:, rows], self.x[:, rows], self.her[rows])
+
+
 class FirstCalc:
     """快速先动概率（B14g），和 `first_mover` 同一个模型，但按速度分布直接积分、不抽样，一批阵容一次算完。
 
@@ -284,6 +300,8 @@ class FirstCalc:
       （权重 1 − Q_a − Q_b，占位去掉她再混合）、她在 a 方的占位里（Q_a）、在 b 方的（Q_b）；后两支按她明确在场算
       （分档、对双方限速），这一方其余的占位也去掉她。Q = 这一方还没选的几手 q_k 之和（同一名英雄只能出现一次，
       几支互斥）。先动概率对一方的生存函数是线性的，所以「她在第几手」可以先在生存函数上按 q_k 合并（`fills` 的 "hel"）。
+    - 占位里去掉已预禁的和双方已选的英雄（不会再被选，CR05-2）再归一，她也一样（q_k 按去掉后的条件概率）：
+      `prob` 自动去掉 a、b 里的，`prob_batch` 由 exclude 逐行给（`fill_rows` / `slots_ex`）。
     """
 
     def __init__(self, table: SpeedTable, *, weights: dict[str, float] | None = None,
@@ -373,6 +391,146 @@ class FirstCalc:
             self._cache[key] = hit
         return hit
 
+    # —— 占位去掉不会再出现的英雄（预禁 + 已选，CR05-2） ——
+    # 每手占位的生存函数是各英雄生存函数按权重的线性组合，去掉一组英雄 E = 减掉它们那部分、再除以剩下的权重。
+    # 逐行（每个阵容的 E 不一样）向量化：只对 E 里的英雄算，不用把几百名英雄重新混合一遍。
+
+    def _slot_lin(self, grade: str | None, cap: float | None) -> np.ndarray:
+        """[TEAM, K] 每手占位（不去掉任何英雄）的线性生存函数，和 `fills` 用同一份权重。"""
+        key = ("#slot_lin", analysis_grade(grade), cap)
+        hit = self._cache.get(key)
+        if hit is None:
+            ws = self.slot_weights or [None] * TEAM
+            hit = self._cache[key] = np.exp(np.stack([
+                self._mixture(ws[k], grade, cap) if ws[k] else self.log_survival(None, grade, None, cap)
+                for k in range(TEAM)]))
+        return hit
+
+    def _excluded(self, codes: Sequence[str | None], ex: np.ndarray) -> _Excl:
+        """ex [B, E]（codes 的下标；编号 None 的是空位，同一行重复的只算一次）→ `_Excl`。占位用的是官方直方图合计
+        （没有权重）的那几手去不掉，权重记 0。"""
+        ex = np.asarray(ex, dtype=np.int64).reshape(len(ex), -1)
+        u, inv = np.unique(ex, return_inverse=True)
+        inv = inv.reshape(ex.shape)
+        ws = [(self.slot_weights[k] if self.slot_weights and self.slot_weights[k] else self.weights) or {}
+              for k in range(TEAM)]
+        wu = np.array([[w.get(codes[i], 0.0) if codes[i] else 0.0 for i in u] for w in ws]).reshape(TEAM, len(u))
+        has = np.zeros((len(ex), len(u)), dtype=bool)
+        has[np.arange(len(ex))[:, None], inv] = True
+        common = has.all(axis=0) if len(ex) else np.zeros(len(u), dtype=bool)
+        var = has & ~common
+        width = int(var.sum(axis=1).max()) if len(ex) else 0
+        order = np.argsort(~var, axis=1, kind="stable")[:, :width]  # 每行另外的排前面
+        valid = np.take_along_axis(var, order, axis=1)
+        hel = np.array([self.fill_cap is not None and codes[i] == self.fill_cap for i in u], dtype=bool)
+        return _Excl(u, np.flatnonzero(common), wu[:, common], order, wu[:, order] * valid[None], wu @ has.T,
+                     (has & hel[None, :]).any(axis=1))
+
+    def fill_q_rows(self, n: np.ndarray, info: _Excl) -> np.ndarray:
+        """逐行的 `fill_q`：已有 n [B] 名、占位去掉 info（`_excluded`）里的英雄后，补上的占位里有 `fill_cap` 的概率
+        Σ_{k ≥ n} q_k ÷ (1 − 第 k 手被去掉的权重)；她自己被去掉（预禁 / 已选）的行是 0。"""
+        if not self.fill_cap:
+            return np.zeros(len(n))
+        return self.hel_weights(n, info).sum(axis=1)
+
+    def slots_ex(self, codes: Sequence[str | None], grade: str | None, cap: float | None, rest: bool, info: _Excl,
+                 lo: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """每行每手的占位，去掉 info（`_excluded`）里的英雄再归一（rest 时另外去掉 `fill_cap`）→ (slots, suf, pos)：
+        行按 lo 排好序，pos[b] = 第 b 行排好序后的位置；slots[k, i] = 第 i 行第 k 手的占位（线性生存函数），
+        suf[k, i] = 第 k 手往后的积（suf[TEAM] = 1）。第 k 手只算 lo ≤ k 的行（其余用不到，没填）。
+        某一手的权重全被去掉了（不会发生）就用没去掉的。"""
+        full = self._slot_lin(grade, cap)  # [TEAM, K]
+        lin = np.zeros((len(info.u), full.shape[1]))
+        for j, i in enumerate(info.u):
+            if codes[i]:
+                lin[j] = np.exp(self.log_survival(codes[i], grade, None, cap))
+        dt = self.dtype  # 搜索用的快速档是 float32
+        lo = np.asarray(lo, dtype=np.int64)
+        order = np.argsort(lo, kind="stable")
+        pos = np.empty_like(order)
+        pos[order] = np.arange(len(order))
+        cut = np.searchsorted(lo[order], np.arange(TEAM), side="right")  # cut[k] = lo ≤ k 的行数（排好序后是前缀）
+        base = full - info.wc @ lin[info.common]  # 每行都去掉的
+        x = info.x[:, order]
+        add = np.zeros_like(x)
+        per_row = None  # 各行不一样时，每行另外减掉她的那部分
+        if rest and self.fill_cap:  # 另外去掉她（用到 rest 的行她都还没被去掉，保险起见按行判断）
+            hs = np.exp(self.log_survival(self.fill_cap, grade, None, cap))
+            add = self._hel_q()[:, None] * ~info.her[order][None, :]
+            if (add == add[:, :1]).all():  # 各行一样：并进每行都去掉的那部分
+                base = base - add[:, :1] * hs[None, :]
+            else:
+                per_row = add[..., None] * hs[None, None, :]
+        g = lin.astype(dt)[info.var[order]]  # [R, V, K] 每行另外去掉的
+        wv = info.wv[:, order].astype(dt)
+        slots = np.empty((TEAM, len(lo), full.shape[1]), dtype=dt)
+        suf = np.empty((TEAM + 1, len(lo), full.shape[1]), dtype=dt)
+        suf[TEAM] = 1.0
+        for k in range(TEAM):
+            r = int(cut[k])
+            if not r:
+                continue
+            out = slots[k, :r]
+            np.einsum("be,bek->bk", wv[k, :r], g[:r], out=out)
+            np.subtract(base[k].astype(dt)[None, :], out, out=out)
+            if per_row is not None:
+                out -= per_row[k, :r].astype(dt)
+            den = 1.0 - x[k, :r] - add[k, :r]
+            ok = den > 1e-9
+            out /= np.where(ok, den, 1.0).astype(dt)[:, None]
+            if not ok.all():
+                out[~ok] = full[k].astype(dt)
+        for k in range(TEAM - 1, -1, -1):
+            r = int(cut[k])
+            np.multiply(suf[k + 1, :r], slots[k, :r], out=suf[k, :r])
+        return slots, suf, pos
+
+    def _hel_q(self) -> np.ndarray:
+        """[TEAM] 第 k 手占位是 `fill_cap` 的概率 q_k（没去掉任何英雄时）。"""
+        return np.array([(w or {}).get(self.fill_cap, 0.0) for w in self.slot_weights[:TEAM]])
+
+    @staticmethod
+    def tail(slots: np.ndarray, suf: np.ndarray, rows: np.ndarray, n: np.ndarray,
+             hel: np.ndarray | None = None) -> np.ndarray:
+        """`slots_ex` 的结果 → [len(rows), K] 已有 n 名时补上的占位之和（对数）；rows = 排好序后的位置。
+        hel [len(rows), TEAM] 给了 = 正好一手是她：第 m + d 手是她（按 hel 加权）时其余几手的积
+        = 第 m … m + d − 1 手的积 × suf[m + d + 1]；全 0 的行是 0。"""
+        m = np.minimum(np.asarray(n, dtype=np.int64), TEAM)
+        floor = _floor(suf.dtype)
+        if hel is None:
+            return np.log(np.maximum(suf[m, rows], floor))
+        total = hel.sum(axis=1)
+        w = hel / np.where(total > 0, total, 1.0)[:, None]
+        mix = np.zeros((len(rows), suf.shape[2]), dtype=suf.dtype)
+        before = np.ones((len(rows), suf.shape[2]), dtype=suf.dtype)
+        idx = np.arange(len(rows))
+        for d in range(TEAM):
+            k = m + d
+            live = k < TEAM
+            if not live.any():
+                break
+            kk = np.minimum(k, TEAM - 1)
+            wk = np.where(live, w[idx, kk], 0.0).astype(suf.dtype)
+            mix += wk[:, None] * before * suf[np.minimum(k + 1, TEAM), rows]
+            before *= np.where(live[:, None], slots[kk, rows], 1.0)
+        return np.where((total > 0)[:, None], np.log(np.maximum(mix, floor)), 0.0)
+
+    def hel_weights(self, n: np.ndarray, info: _Excl) -> np.ndarray:
+        """[B, TEAM] 去掉 info 里的英雄后、第 k 手的占位是 `fill_cap` 的概率 q_k ÷ (1 − 这一手被去掉的权重)，
+        只留 k ≥ n 的（还没选的几手）；她自己被去掉的行是 0。按行求和就是 `fill_q_rows`。"""
+        left = 1.0 - info.x  # [TEAM, B]
+        qe = np.where(left > 1e-9, self._hel_q()[:, None] / np.where(left > 1e-9, left, 1.0), self._hel_q()[:, None])
+        qe = qe * (np.arange(TEAM)[:, None] >= np.asarray(n)[None, :]) * ~info.her[None, :]
+        return qe.T
+
+    def fill_rows(self, codes: Sequence[str | None], grade: str | None, cap: float | None, kind: str | None,
+                  n: np.ndarray, info: _Excl) -> np.ndarray:
+        """逐行的 `fills`：[B, K] 已有 n [B] 名时补上的占位之和，每行的占位去掉 info（`_excluded`）里的英雄再归一。
+        kind 同 `fills`（"rest" 另外去掉 `fill_cap`；"hel" = 正好一手是她，按去掉后的 q_k 加权，Q = 0 的行是 0）。"""
+        n = np.asarray(n, dtype=np.int64)
+        slots, suf, pos = self.slots_ex(codes, grade, cap, kind is not None, info, n)
+        return self.tail(slots, suf, pos, n, self.hel_weights(n, info) if kind == "hel" else None)
+
     def tables(self, codes: Sequence[str | None], grade: str | None, speeds: dict[str, float] | None = None,
                cap: float | None = None, fill: str | float | None = None) -> np.ndarray:
         """一组编号（例如 [None, None] + 词表）→ [len(codes) + TEAM + 1, K] 对数生存表：每个编号一行（None = 占位），
@@ -397,8 +555,9 @@ class FirstCalc:
             self._tables[key] = hit
         return hit
 
-    def team_log(self, ids: np.ndarray, table: np.ndarray, pad: int = 0) -> np.ndarray:
-        """ids [B, m]（table 的行号，pad = 空位）→ 这一方最先到的时间的对数生存函数 [B, K]；不到 4 名用占位补。"""
+    def team_log(self, ids: np.ndarray, table: np.ndarray, pad: int = 0, tail: np.ndarray | None = None) -> np.ndarray:
+        """ids [B, m]（table 的行号，pad = 空位）→ 这一方最先到的时间的对数生存函数 [B, K]；不到 4 名用占位补
+        （tail [B, K] = 逐行给的占位，`fill_rows`；没给用 table 最后几行）。"""
         ids = np.asarray(ids, dtype=np.int64).reshape(len(ids), -1)
         n = np.count_nonzero(ids != pad, axis=1)
         # 按队员顺序累加，避免为整批阵容分配 [B, m, K] 临时数组。
@@ -406,16 +565,21 @@ class FirstCalc:
         for column in ids.T:
             out += table[column]
         out -= (ids.shape[1] - n)[:, None].astype(table.dtype) * table[pad][None, :]
+        if tail is not None:  # float32 的表同样截到 e^−60（见 `tables`）
+            return out + (tail if table.dtype == np.float64 else np.maximum(tail, -60.0).astype(table.dtype))
         return out + table[len(table) - TEAM - 1 + np.minimum(n, TEAM)]
 
     def prob_ids(self, ids_a: np.ndarray, ids_b: np.ndarray, table_a: np.ndarray, table_b: np.ndarray,
-                 pad: int = 0, chunk: int = 4096, own: tuple[int, int, np.ndarray] | None = None) -> np.ndarray:
+                 pad: int = 0, chunk: int = 4096, own: tuple[int, int, np.ndarray] | None = None,
+                 tails: tuple[np.ndarray, np.ndarray] | None = None) -> np.ndarray:
         """一批阵容（行号，两方各一份表）→ a 方先动的概率 [B]（不管限速英雄，见 `prob_batch`）。
-        own = (哪一方 0 / 1, 行号, 对数生存函数)：这一方里这个行号的英雄改用给的那一行（限速英雄自己不被限速）。"""
+        own = (哪一方 0 / 1, 行号, 对数生存函数)：这一方里这个行号的英雄改用给的那一行（限速英雄自己不被限速）。
+        tails = 两方逐行的占位 [B, K]（见 `team_log`）。"""
         out = np.empty(len(ids_a))
         for s in range(0, len(ids_a), chunk):
-            la = self.team_log(ids_a[s:s + chunk], table_a, pad)
-            lb = self.team_log(ids_b[s:s + chunk], table_b, pad)
+            ta, tb = (None, None) if tails is None else (tails[0][s:s + chunk], tails[1][s:s + chunk])
+            la = self.team_log(ids_a[s:s + chunk], table_a, pad, ta)
+            lb = self.team_log(ids_b[s:s + chunk], table_b, pad, tb)
             if own is not None:
                 side, row, log = own
                 ids, tab, acc = (ids_a, table_a, la) if side == 0 else (ids_b, table_b, lb)
@@ -436,13 +600,49 @@ class FirstCalc:
     def prob_batch(self, ids_a: np.ndarray, ids_b: np.ndarray, codes: Sequence[str | None],
                    grades: tuple[str | None, str | None] = (None, None),
                    speeds: tuple[dict[str, float] | None, dict[str, float] | None] = (None, None),
-                   pad: int = 0, fill_cap: np.ndarray | None = None) -> np.ndarray:
+                   pad: int = 0, exclude: np.ndarray | None = None) -> np.ndarray:
         """一批阵容（codes 的行号，两方各自一个段位）→ a 方先动的概率 [B]。有限速英雄的行按她的速度分档、
-        其余英雄限速后分别算再平均。fill_cap [B]：这一行的占位里会不会有 `fill_cap`（她被预禁了是 False；None = 都会），
-        会的行按类说明分支合并。"""
+        其余英雄限速后分别算再平均。exclude [B, E]（codes 的行号，pad = 空位）：这一行不会出现在占位里的英雄
+        （预禁 + 双方已选的），占位去掉它们再归一；`fill_cap` 在里面的行占位里不会有她。None = 不去掉。
+        占位里可能有她的行按类说明分支合并。"""
         ids_a = np.asarray(ids_a, dtype=np.int64).reshape(len(ids_a), -1)
         ids_b = np.asarray(ids_b, dtype=np.int64).reshape(len(ids_b), -1)
-        tabs = [self.tables(codes, grades[i], speeds[i]) for i in (0, 1)]
+        counts = [np.count_nonzero(ids != pad, axis=1) for ids in (ids_a, ids_b)]
+        info = None if exclude is None else self._excluded(codes, exclude)
+
+        memo: dict[tuple, tuple] = {}  # 这一批里每手的占位（同一支、段位、限速、是否去掉她）只算一次
+
+        def tails(tag, base: np.ndarray, cap: float | None, kinds=(None, None), sel: np.ndarray | None = None):
+            """两方逐行的占位（去掉 exclude 的）：base = 这一支的行（[B] bool），sel = 其中要的行（None = 全部）；
+            kinds 同 `tables` 的 fill（数字 = 她以这个速度在这一方的占位里）。"""
+            if info is None:
+                return None
+            out = []
+            for side in (0, 1):
+                kind = kinds[side]
+                n = counts[side][base] if sel is None else counts[side][base][sel]
+                if (n >= TEAM).all():  # 这一方都满 4 名了：不用占位
+                    out.append(np.zeros((len(n), len(self.grid))))
+                    continue
+                key = (tag, analysis_grade(grades[side]), cap, kind is not None)
+                if key not in memo:
+                    sub = info.take(base)
+                    lo = np.minimum(counts[0][base], counts[1][base])
+                    memo[key] = (self.slots_ex(codes, grades[side], cap, kind is not None, sub, lo), sub)
+                (slots, suf, pos), sub = memo[key]
+                rows = pos if sel is None else pos[sel]
+                if kind is None or kind == "rest":
+                    out.append(self.tail(slots, suf, rows, n))
+                else:
+                    hel = self.hel_weights(n, sub if sel is None else sub.take(sel))
+                    out.append(self.tail(slots, suf, rows, n, hel)
+                               + self.log_survival(self.fill_cap, grades[side], float(kind), None)[None, :])
+            return out
+
+        def table(i: int, cap: float | None, fill=None):
+            return self.tables(codes, grades[i], speeds[i], cap, None if info is not None else fill)
+
+        tabs = [table(i, None) for i in (0, 1)]
         out = np.empty(len(ids_a))
         rest = np.ones(len(ids_a), dtype=bool)
         for c in {i for i, code in enumerate(codes) if code and self._rule(code).get("cap")}:
@@ -456,23 +656,26 @@ class FirstCalc:
                 levels = self.cap_levels(Unit("", code, grades[side], (speeds[side] or {}).get(code)))
                 for v in levels:
                     cap = float(self._rule(code)["cap"]) * v
-                    t = [self.tables(codes, grades[i], speeds[i], cap) for i in (0, 1)]
+                    t = [table(i, cap) for i in (0, 1)]
                     own = (side, c, self.log_survival(code, grades[side], v, None))  # 她自己不被限速
-                    acc += self.prob_ids(ids_a[rows], ids_b[rows], t[0], t[1], pad, own=own)
+                    acc += self.prob_ids(ids_a[rows], ids_b[rows], t[0], t[1], pad, own=own,
+                                         tails=tails(("cap", c, side), rows, cap))
                 out[rows] = acc / len(levels)
         q = np.zeros((2, len(ids_a)))
         if self.fill_cap:  # 占位里可能有她的行
-            for side, ids in enumerate((ids_a, ids_b)):
-                q[side] = self.fill_q[np.minimum(np.count_nonzero(ids != pad, axis=1), TEAM)]
-            q[:, ~(rest & (fill_cap if fill_cap is not None else True))] = 0.0
+            for side in (0, 1):
+                q[side] = (self.fill_q[np.minimum(counts[side], TEAM)] if info is None
+                           else self.fill_q_rows(counts[side], info))
+            q[:, ~rest] = 0.0
         held = q.any(axis=0)
         rest &= ~held
         if rest.any():
-            out[rest] = self.prob_ids(ids_a[rest], ids_b[rest], tabs[0], tabs[1], pad)
+            out[rest] = self.prob_ids(ids_a[rest], ids_b[rest], tabs[0], tabs[1], pad, tails=tails("rest", rest, None))
         if held.any():
             ia, ib, q = ids_a[held], ids_b[held], q[:, held]
-            t = [self.tables(codes, grades[i], speeds[i], None, "rest") for i in (0, 1)]
-            p = (1.0 - q.sum(axis=0)) * self.prob_ids(ia, ib, t[0], t[1], pad)  # 占位里没有她
+            t = [table(i, None, "rest") for i in (0, 1)]
+            p = (1.0 - q.sum(axis=0)) * self.prob_ids(ia, ib, t[0], t[1], pad,
+                                                     tails=tails("held", held, None, ("rest", "rest")))  # 占位里没有她
             for side in (0, 1):  # 她在这一方的占位里
                 rows = q[side] > 0
                 if not rows.any():
@@ -481,8 +684,10 @@ class FirstCalc:
                 levels = self.cap_levels(Unit("", self.fill_cap, grades[side]))
                 for v in levels:
                     cap = float(self._rule(self.fill_cap)["cap"]) * v
-                    t = [self.tables(codes, grades[i], speeds[i], cap, v if i == side else "rest") for i in (0, 1)]
-                    acc += self.prob_ids(ia[rows], ib[rows], t[0], t[1], pad)
+                    kinds = tuple(v if i == side else "rest" for i in (0, 1))
+                    t = [table(i, cap, kinds[i]) for i in (0, 1)]
+                    acc += self.prob_ids(ia[rows], ib[rows], t[0], t[1], pad,
+                                         tails=tails("held", held, cap, kinds, rows))
                 p[rows] += q[side, rows] * acc / len(levels)
             out[held] = p
         return out
@@ -491,23 +696,39 @@ class FirstCalc:
              fill: bool = True, exclude: Iterable[str] = ()) -> float:
         """a 方先动的概率（单个阵容，英雄按这一方的选人顺序）。每方不到 4 名时用各自段位（grades）的占位补还没选的
         那几手（fill=False 不补：只看已有的英雄，B14g2 页面显示用；两方都要有英雄）；Unit.grade 没填的用这一方的段位。
-        exclude = 不会出现在占位里的英雄（被预禁的）。"""
+        exclude = 不会出现在占位里的英雄（被预禁的）；a、b 里已选的也不会，自动去掉（占位去掉它们再归一）。"""
         units = [*a, *b]
         cap_unit = next((u for u in units if self._rule(u.code).get("cap")), None)
+        ex = sorted({*exclude, *(u.code for u in units if u.code)}) if fill else []
+        ctx = None
+        if ex:
+            codes = [None, *ex]
+            ctx = (codes, self._excluded(codes, np.arange(1, len(codes))[None, :]))
         q = [0.0, 0.0]
-        if fill and cap_unit is None and self.fill_cap and self.fill_cap not in exclude:
-            q = [float(self.fill_q[min(len(x), TEAM)]) for x in (a, b)]
+        if fill and cap_unit is None and self.fill_cap:
+            q = [float(self.fill_q[min(len(x), TEAM)]) if ctx is None
+                 else float(self.fill_q_rows(np.array([len(x)]), ctx[1])[0]) for x in (a, b)]
         if not any(q):
-            return self._prob(a, b, grades, fill, cap_unit, 0 if cap_unit in a else 1)
-        total = (1.0 - sum(q)) * self._prob(a, b, grades, fill, None, 0, "rest")  # 占位里没有她
+            return self._prob(a, b, grades, fill, cap_unit, 0 if cap_unit in a else 1, ctx=ctx)
+        total = (1.0 - sum(q)) * self._prob(a, b, grades, fill, None, 0, "rest", ctx=ctx)  # 占位里没有她
         for t in (0, 1):  # 她在这一方的占位里
             if q[t]:
-                total += q[t] * self._prob(a, b, grades, fill, Unit("", self.fill_cap, grades[t]), t, "rest", held=True)
+                total += q[t] * self._prob(a, b, grades, fill, Unit("", self.fill_cap, grades[t]), t, "rest", held=True,
+                                           ctx=ctx)
         return total
 
+    def _fill_one(self, ctx: tuple | None, grade: str | None, cap: float | None, kind: str | None,
+                  m: int) -> np.ndarray:
+        """单个阵容的占位：ctx = (codes, `_excluded` 的结果) 时去掉里面的英雄，None 用缓存的 `fills`。"""
+        if ctx is None:
+            return self.fills(grade, cap, kind)[m]
+        return self.fill_rows(ctx[0], grade, cap, kind, np.array([m]), ctx[1])[0]
+
     def _prob(self, a: Sequence[Unit], b: Sequence[Unit], grades: tuple[str | None, str | None], fill: bool,
-              cap_unit: Unit | None, cap_side: int, kind: str | None = None, held: bool = False) -> float:
-        """`prob` 的一支：cap_unit = 限速英雄（在 cap_side 那一方；held = 她在那一方的占位里），kind 见 `fills`。"""
+              cap_unit: Unit | None, cap_side: int, kind: str | None = None, held: bool = False,
+              ctx: tuple | None = None) -> float:
+        """`prob` 的一支：cap_unit = 限速英雄（在 cap_side 那一方；held = 她在那一方的占位里），kind 见 `fills`，
+        ctx 见 `_fill_one`。"""
         levels = self.cap_levels(Unit("", cap_unit.code, cap_unit.grade or grades[cap_side],
                                       cap_unit.speed)) if cap_unit else [None]
         total = 0.0
@@ -526,11 +747,17 @@ class FirstCalc:
                     return acc
                 m = min(len(units), TEAM)
                 if held and t == cap_side:
-                    return acc + self.fills(grade, cap, "hel")[m] + self.log_survival(cap_unit.code, grade, v, None)
-                return acc + self.fills(grade, cap, kind)[m]
+                    return acc + self._fill_one(ctx, grade, cap, "hel", m) + self.log_survival(cap_unit.code, grade, v,
+                                                                                                None)
+                return acc + self._fill_one(ctx, grade, cap, kind, m)
 
             total += float(_integrate(side(a, 0)[None], side(b, 1)[None])[0])
         return total / len(levels)
+
+
+def _floor(dtype) -> float:
+    """对数前截到的下限：float64 同 `log_survival`（1e-300），float32 用它能表示的最小正数（之后还会截到 e^−60）。"""
+    return 1e-300 if np.dtype(dtype) == np.float64 else float(np.finfo(dtype).tiny)
 
 
 def _normalize(weights: dict[str, float] | None) -> dict[str, float] | None:
@@ -572,8 +799,9 @@ def state_first_probs(calc: FirstCalc, states: Sequence, speeds: dict[str, dict[
         opts = {s: _side_options(st.picks.get(s, []), st.banned.get(s) if st.state == POSTBAN_STATE else None)
                 for s in rules.SIDES}
         unit = lambda s, c: Unit(s, c, g[s], (speeds.get(s) or {}).get(c))  # noqa: E731
-        prebans = [c for s in rules.SIDES for c in st.prebans.get(s, [])]
-        ps = [calc.prob([unit("F", c) for c in f], [unit("S", c) for c in sd], (g["F"], g["S"]), exclude=prebans)
+        # 占位里不会有的：预禁的、双方已选的（含 5 名里假设被禁的那名）
+        gone = [c for s in rules.SIDES for c in [*st.prebans.get(s, []), *st.picks.get(s, [])]]
+        ps = [calc.prob([unit("F", c) for c in f], [unit("S", c) for c in sd], (g["F"], g["S"]), exclude=gone)
               for f in opts["F"] for sd in opts["S"]]
         out[i] = float(np.mean(ps))
     return out
@@ -602,12 +830,11 @@ def ids_first_probs(calc: FirstCalc, ids: np.ndarray, states: Sequence[int], cod
                     pad: int = 0) -> np.ndarray:
     """一批选秀局面（`encode` 的 17 个位置，值是 codes 的行号，pad = 空位）→ 局面 states[j] 先手方先动的概率
     [B, len(states)]（B14g2 搜索用）。规则同 `state_first_probs`：后禁之后去掉被禁的；一方 5 名都在、还没后禁时对
-    去掉一名（保护位除外）的各种情况平均；不到 4 名用各自段位的占位补。同一阵容（不管顺序）只算一次。"""
+    去掉一名（保护位除外）的各种情况平均；不到 4 名用各自段位的占位补（去掉预禁的和双方已选的）。同一阵容（不管顺序）
+    只算一次。"""
     ids = np.asarray(ids, dtype=np.int64)
     out = np.empty((len(ids), len(states)))
-    # 占位里的限速英雄被预禁了：这些行的占位里不会有她
-    hel = codes.index(calc.fill_cap) if calc.fill_cap and calc.fill_cap in codes else None
-    banned = (ids[:, 1:5] == hel).any(axis=1) if hel is not None else np.zeros(len(ids), dtype=bool)  # encode.PREBAN_POS
+    prebans = np.sort(ids[:, 1:5], axis=1)  # encode.PREBAN_POS；占位里不会有它们
     for j, state in enumerate(states):
         k = min(int(state), 2 * rules.PICKS_PER_SIDE)
         sides = []
@@ -618,20 +845,21 @@ def ids_first_probs(calc: FirstCalc, ids: np.ndarray, states: Sequence[int], cod
                 hit = (a == ban) & (ban != pad)
                 a[hit & (np.cumsum(hit, axis=1) == 1)] = pad
             sides.append(_canon(a, pad))
-        key = np.concatenate([*sides, banned[:, None]], axis=1)
+        # 后禁之后两方都是 4 名、不用占位，所以 key 里去掉被禁的那名不影响占位
+        key = np.concatenate([*sides, prebans], axis=1)
         uniq, inv = np.unique(key, axis=0, return_inverse=True)
         inv = inv.reshape(-1)
-        cut = sides[0].shape[1]
+        cut, cut2 = sides[0].shape[1], sides[0].shape[1] + sides[1].shape[1]
         opts = []
-        for part in (uniq[:, :cut], uniq[:, cut:-1]):
+        for part in (uniq[:, :cut], uniq[:, cut:cut2]):
             if state != POSTBAN_STATE and part.shape[1] > TEAM:  # 5 名都在：去掉一名（第 0 列是保护位，不去）
                 opts.append([np.delete(part, i, axis=1) for i in range(1, part.shape[1])])
             else:
                 opts.append([part])
         a_all = np.concatenate([fa for fa in opts[0] for _ in opts[1]])
         b_all = np.concatenate([sb for _ in opts[0] for sb in opts[1]])
-        free = np.tile(uniq[:, -1] == 0, len(opts[0]) * len(opts[1]))
-        p = calc.prob_batch(a_all, b_all, codes, grades, speeds, pad, free).reshape(-1, len(uniq))
+        gone = np.tile(uniq, (len(opts[0]) * len(opts[1]), 1))  # 预禁 + 双方已选的（含 5 名里假设被禁的）
+        p = calc.prob_batch(a_all, b_all, codes, grades, speeds, pad, gone).reshape(-1, len(uniq))
         out[:, j] = p.mean(axis=0)[inv]
     return out
 
@@ -647,8 +875,6 @@ def match_first_probs(calc: FirstCalc, tokens: np.ndarray, codes: Sequence[str],
     pick_ids = idx[:, 5:5 + 2 * rules.PICKS_PER_SIDE]  # encode.PICK_POS = 5
     ban_ids = idx[:, 15:17]  # encode.BAN_POS
     gf, gs = grade_ids[:, 0], grade_ids[:, 1]
-    # 占位里的限速英雄被预禁了：这些场的占位里不会有她
-    free = ~(idx[:, 1:5] == names.index(calc.fill_cap)).any(axis=1) if calc.fill_cap in names[1:] else None
     groups = [(a, b, (gf == a) & (gs == b)) for a in np.unique(gf) for b in np.unique(gs)]
     for state in range(POSTBAN_STATE + 1):
         k = min(state, 2 * rules.PICKS_PER_SIDE)
@@ -665,13 +891,13 @@ def match_first_probs(calc: FirstCalc, tokens: np.ndarray, codes: Sequence[str],
                 opts[s] = [np.delete(ids, i, axis=1) for i in range(ids.shape[1]) if i != rules.PROTECTED_SLOT]
             else:
                 opts[s] = [ids]
+        gone = idx[:, [*range(1, 5), *range(5, 5 + k)]]  # 占位里不会有的：预禁的、到这个局面为止双方已选的
         acc = np.zeros(n)
         for fa in opts["F"]:
             for sb in opts["S"]:
                 for a, b, m in groups:
                     if m.any():
-                        acc[m] += calc.prob_batch(fa[m], sb[m], names, (buckets[a], buckets[b]),
-                                                  fill_cap=free[m] if free is not None else None)
+                        acc[m] += calc.prob_batch(fa[m], sb[m], names, (buckets[a], buckets[b]), exclude=gone[m])
         out[:, state] = acc / (len(opts["F"]) * len(opts["S"]))
     return out
 
