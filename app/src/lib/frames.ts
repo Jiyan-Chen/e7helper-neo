@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "./api";
+import { useEngine } from "./store";
 
 /**
  * /ws/frames 帧频道（二进制 JPEG）。返回最新一帧的 object URL；设备没连上时为 null。
@@ -8,6 +9,8 @@ import { api } from "./api";
  */
 export function useFrames(enabled: boolean, fps = 2, scale = 0.5): string | null {
   const [url, setUrl] = useState<string | null>(null);
+  // 引擎换了端口和 token（store.ts 的 recoverEngine）时立刻用新连接重开
+  const connection = useEngine((s) => s.connection);
   useEffect(() => {
     if (!enabled) {
       setUrl(null);
@@ -23,7 +26,6 @@ export function useFrames(enabled: boolean, fps = 2, scale = 0.5): string | null
       setUrl(null);
     };
     const open = () => {
-      // 每次都取当前的客户端：引擎换了端口和 token 后（store.ts 的 recoverEngine）用新的连
       ws = new WebSocket(api().wsUrl("/ws/frames", { fps, scale, quality: 70 }));
       ws.binaryType = "blob";
       ws.onmessage = (ev) => {
@@ -50,6 +52,6 @@ export function useFrames(enabled: boolean, fps = 2, scale = 0.5): string | null
       ws?.close();
       if (current) URL.revokeObjectURL(current);
     };
-  }, [enabled, fps, scale]);
+  }, [enabled, fps, scale, connection]);
   return url;
 }
