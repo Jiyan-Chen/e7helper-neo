@@ -223,6 +223,10 @@ def _core_router(services: Services) -> APIRouter:
         if fn is None:
             raise ApiError(501, "not_supported", "这个服务不能远程关闭")
         log.info("收到关闭请求")
+        # 先停调度器、急停任务（同时清空排队），再让服务退出：uvicorn 关闭时要先等在途请求（最多几秒），
+        # 停任务排在那之后的话，关掉窗口后游戏还会被点一会儿（CR-08 G2）
+        scheduler.stop()
+        scheduler.emergency_stop()
         fn()
         return {"shutting_down": True}
 

@@ -162,6 +162,18 @@ def summarize(rows: list[dict], artifacts: dict[str, dict]) -> dict:
             "stats": _medians(rows), "latest": dates[-1] if dates else ""}
 
 
+def _rename_artifacts(out: dict, artifacts: dict[str, dict]) -> dict:
+    """按当前的神器表重填缓存里的神器中文名（缓存里的是写缓存那一刻的，之后图鉴更新可能补上了新神器的名字）。
+    表里没有的保留原名。"""
+    def fill(items) -> list:
+        return [{**a, "name": (artifacts.get(a.get("code")) or {}).get("name") or a.get("name", "")}
+                if isinstance(a, dict) else a for a in items or ()]
+
+    combos = [{**c, "artifacts": fill(c.get("artifacts"))} if isinstance(c, dict) else c
+              for c in out.get("combos") or ()]
+    return {**out, "artifacts": fill(out.get("artifacts")), "combos": combos}
+
+
 def get_builds(hero: Hero, cache_dir: Path, artifacts: dict[str, dict], *, refresh: bool = False,
                fetch: PostFetch | None = None, now: float | None = None) -> dict:
     """汇总后的配装方案；缓存没过期且不要求刷新时直接用缓存。下载失败但有旧缓存时返回旧的（带 stale）。"""
@@ -176,7 +188,7 @@ def get_builds(hero: Hero, cache_dir: Path, artifacts: dict[str, dict], *, refre
     if cached and cached.get("format") != CACHE_FORMAT:
         cached = None
     if cached and not refresh and now - cached.get("fetched", 0) < CACHE_TTL:
-        return cached
+        return _rename_artifacts(cached, artifacts)
     try:
         raw = json.loads((fetch or post_builds)(hero.name_en))
         rows = raw.get("data") if isinstance(raw, dict) else None
@@ -185,7 +197,7 @@ def get_builds(hero: Hero, cache_dir: Path, artifacts: dict[str, dict], *, refre
     except (BuildsError, ValueError) as e:
         if cached:
             log.warning("配装数据下载失败，用旧的缓存：%s", e)
-            return {**cached, "stale": True}
+            return {**_rename_artifacts(cached, artifacts), "stale": True}
         raise BuildsError(str(e)) from e
     out = {"code": hero.code, "format": CACHE_FORMAT, "fetched": now, **summarize(rows, artifacts)}
     cache_dir.mkdir(parents=True, exist_ok=True)
