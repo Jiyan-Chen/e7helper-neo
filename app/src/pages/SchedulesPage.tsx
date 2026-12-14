@@ -1,7 +1,7 @@
 // 计划：列表 + 新建 / 编辑。三种触发方式见 architecture.md「定时调度」。
 import { useQueryClient } from "@tanstack/react-query";
 import { CalendarPlus, Pause, Pencil, Play, Trash2 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ConfigForm } from "@/components/module/ConfigForm";
 import { STATUS_COLOR } from "@/components/module/RecentRuns";
 import { Check } from "@/components/ui/Check";
@@ -9,7 +9,7 @@ import { confirmDialog } from "@/components/ui/Confirm";
 import { Dialog } from "@/components/ui/Dialog";
 import { Select } from "@/components/ui/Select";
 import { toast } from "@/components/ui/Toast";
-import { api, errorMessage } from "@/lib/api";
+import { ApiError, api, errorMessage } from "@/lib/api";
 import { isDev } from "@/lib/env";
 import { useModuleDetail, useModules, useNow, useSchedules } from "@/lib/hooks";
 import { moduleName, statusLabel, triggerLabel } from "@/lib/labels";
@@ -36,7 +36,7 @@ export function SchedulesPage() {
       await fn();
       if (ok) toast(ok);
     } catch (e) {
-      toast(errorMessage(e), "error");
+      toast(scheduleError(e), "error");
     } finally {
       void refresh();
     }
@@ -180,6 +180,27 @@ function IconButton({ label, onClick, danger, children }: { label: string; onCli
 // ---------------------------------------------------------------- 编辑
 
 type TriggerType = Trigger["type"];
+type TriggerDraft = Exclude<Trigger, { type: "interval" }> | { type: "interval"; minutes: number | string };
+const DEFAULT_INTERVAL = { type: "interval", minutes: 30 } as const;
+
+/** 跟引擎一致，间隔可以是小数。输入中先保留原文，提交时再转成分钟数。 */
+function parseTrigger(draft: TriggerDraft): Trigger | string {
+  if (draft.type === "interval") {
+    const minutes = Number(draft.minutes);
+    if (!Number.isFinite(minutes) || minutes < 1 || minutes > 7 * 24 * 60) return "请输入 1 到 10080 之间的分钟数。";
+    return { type: "interval", minutes };
+  }
+  if (draft.type === "daily" && !/^([01]\d|2[0-3]):[0-5]\d$/.test(draft.at)) return "请选择每天运行的时间，例如 03:05。";
+  return draft;
+}
+
+function scheduleError(e: unknown): string {
+  if (e instanceof ApiError && e.status === 422 && Array.isArray(e.detail)) {
+    const reasons = e.detail.map((d) => d.msg).filter(Boolean);
+    if (reasons.length) return reasons.join("，");
+  }
+  return errorMessage(e);
+}
 
 const TRIGGER_OPTIONS: { value: TriggerType; label: string }[] = [
   { value: "interval", label: "每隔一段时间" },
@@ -200,10 +221,11 @@ export function ScheduleEditor({
 }) {
   const [moduleId, setModuleId] = useState(schedule?.module ?? preset?.module ?? initial?.module ?? moduleOptions[0]?.value ?? "");
   const [name, setName] = useState(schedule?.name ?? preset?.preset.name ?? initial?.name ?? "");
-  const [trigger, setTrigger] = useState<Trigger>(schedule?.trigger ?? preset?.preset.trigger ?? { type: "interval", minutes: 30 });
+  const [trigger, setTrigger] = useState<TriggerDraft>(schedule?.trigger ?? preset?.preset.trigger ?? DEFAULT_INTERVAL);
   const [onBusy, setOnBusy] = useState<ScheduleSpec["on_busy"]>(schedule?.on_busy ?? "queue");
   const [config, setConfig] = useState<Record<string, unknown> | null>(schedule?.config ?? initial?.config ?? null);
   const [saving, setSaving] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const { data: detail } = useModuleDetail(moduleId);
   const fields = useMemo(() => (detail ? fieldsOf(detail.config_schema) : []), [detail]);
   const ui = moduleUI(moduleId);
@@ -211,21 +233,34 @@ export function ScheduleEditor({
   // 新建时以模块当前设置为底（加上推荐计划的覆盖）
   const cfg = config ?? (detail ? { ...detail.config, ...(preset?.preset.config ?? {}) } : null);
 
+  useEffect(() => {
+    setSubmitError(null);
+  }, [moduleId, name, trigger, onBusy, config]);
+
+  // 等新功能的详情加载完成再判断，支持按游戏时间的功能之间切换时保留原选择。
+  useEffect(() => {
+    if (trigger.type === "module" && detail && !detail.supports_next_due) setTrigger(DEFAULT_INTERVAL);
+  }, [trigger.type, detail]);
+
   const setType = (t: TriggerType) =>
-    setTrigger(t === "interval" ? { type: "interval", minutes: 30 } : t === "daily" ? { type: "daily", at: "03:05" } : { type: "module", min_interval_minutes: 10 });
+    setTrigger(t === "interval" ? DEFAULT_INTERVAL : t === "daily" ? { type: "daily", at: "03:05" } : { type: "module", min_interval_minutes: 10 });
+
+  const parsed = parseTrigger(trigger);
+  const problem = typeof parsed === "string" ? parsed : null;
 
   const save = async () => {
-    if (!cfg) return;
+    if (!cfg || typeof parsed === "string") return;
+    setSubmitError(null);
     setSaving(true);
     try {
-      const body = { module: moduleId, name, trigger, on_busy: onBusy, config: runConfig(cfg) };
+      const body = { module: moduleId, name, trigger: parsed, on_busy: onBusy, config: runConfig(cfg) };
       if (schedule) await api().updateSchedule(schedule.id, body);
       else await api().createSchedule(body);
       toast(schedule ? "计划已保存" : "计划已添加");
       onSaved();
       onClose();
     } catch (e) {
-      toast(errorMessage(e), "error");
+      setSubmitError(scheduleError(e));
     } finally {
       setSaving(false);
     }
@@ -241,8 +276,9 @@ export function ScheduleEditor({
       className="w-[680px]"
       footer={
         <>
+          {submitError && <p role="alert" className="min-w-0 flex-1 self-center text-sm wrap-anywhere text-bad">{submitError}</p>}
           <button type="button" className="btn btn-ghost" onClick={onClose}>取消</button>
-          <button type="button" className="btn btn-go" disabled={saving || !cfg || !moduleId} onClick={save}>{schedule ? "保存" : "添加"}</button>
+          <button type="button" className="btn btn-go" disabled={saving || !cfg || !moduleId || !!problem} onClick={save}>{schedule ? "保存" : "添加"}</button>
         </>
       }
     >
@@ -261,18 +297,19 @@ export function ScheduleEditor({
           <Row label="间隔" hint="从上次结束算起">
             <span className="flex items-center gap-2">
               每
-              <input className="field num w-20 text-right" inputMode="numeric" value={trigger.minutes} aria-label="间隔分钟"
-                onChange={(e) => setTrigger({ type: "interval", minutes: Number(e.target.value) || 0 })} />
+              <input className="field num w-20 text-right" inputMode="decimal" value={trigger.minutes} aria-label="间隔分钟" aria-invalid={!!problem}
+                onChange={(e) => setTrigger({ type: "interval", minutes: e.target.value })} />
               分钟
             </span>
           </Row>
         )}
         {trigger.type === "daily" && (
           <Row label="时间" hint="北京时间">
-            <input type="time" className="field num w-32" value={trigger.at} aria-label="每天的时间"
+            <input type="time" className="field num w-32" value={trigger.at} aria-label="每天的时间" aria-invalid={!!problem}
               onChange={(e) => setTrigger({ type: "daily", at: e.target.value })} />
           </Row>
         )}
+        {problem && <p role="alert" className="ml-48 text-xs text-bad">{problem}</p>}
         {trigger.type === "module" && (
           <Row label="说明">
             <span className="text-sm text-muted">由功能自己决定什么时候运行。</span>
