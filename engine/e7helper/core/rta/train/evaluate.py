@@ -22,6 +22,7 @@ import torch
 from .. import encode, metrics
 from ..model import calibrate, calibrate_heads, effective_first, mix
 from . import nets
+from .sampling import evaluation_rows
 
 TOPK = (1, 5, 8)
 
@@ -261,7 +262,7 @@ def evaluate_run(run: Path, ds, split: str = "test", device: str = "cpu", speed_
 
     model, vocab, ckpt = load_run(run, device)
     cfg = ckpt["config"]
-    parts = ds.split(cfg["test_days"], cfg["val_days"])
+    parts = evaluation_rows(ds, cfg)
     rows = parts[split]
     x = ds.encode(vocab, rows)
     train_heroes = ds.encode(vocab, parts["train"])["heroes"]
@@ -301,7 +302,7 @@ def first_calc(ds, train_rows: np.ndarray, speed_table=None):
     table = speed_table if speed_table is not None else speed.load()
     if table is None:
         return None
-    tokens = ds.tokens[train_rows[ds.extra[train_rows] == 0]]
+    tokens = ds.tokens[train_rows]
     return speed.FirstCalc(table, weights=dict(encode.pick_counts(tokens, ds.codes)),
                            slot_weights=speed.slot_counts(tokens, ds.codes))
 

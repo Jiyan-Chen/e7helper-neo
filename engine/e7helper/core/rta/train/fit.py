@@ -23,6 +23,7 @@ import torch
 from .. import encode, metrics
 from ..dataset import Dataset
 from . import evaluate, nets, runs_dir
+from .sampling import unk_mask
 
 
 @dataclass
@@ -248,8 +249,9 @@ def train(ds: Dataset, cfg: TrainConfig, *, out_dir: Path | None = None, stop: t
                 idx = perm[b * cfg.batch:(b + 1) * cfg.batch]
                 h, c, yy, hd = heroes[idx], ctx[idx], y[idx], head[idx]
                 bt = nets.ban_targets(h) if model.has_ban else None  # 在换 UNK 之前算标签
+                original = h
                 if cfg.unk_rate > 0:
-                    swap = (torch.rand(h.shape, device=device) < cfg.unk_rate) & (h >= encode.FIRST_HERO)
+                    swap = unk_mask(h, torch.rand(h.shape, device=device), cfg.unk_rate)
                     h = torch.where(swap, torch.full_like(h, encode.UNK), h)
                 if cfg.rule_unknown_rate > 0:
                     hide = torch.rand(len(c), device=device) < cfg.rule_unknown_rate
@@ -257,7 +259,7 @@ def train(ds: Dataset, cfg: TrainConfig, *, out_dir: Path | None = None, stop: t
                     c[:, 2] = torch.where(hide, torch.full_like(c[:, 2], encode.RULE_UNKNOWN), c[:, 2])
                 for group in opt.param_groups:
                     group["lr"] = _lr_at(step, total, cfg)
-                parts_ = nets.train_losses(model, h, c, yy, size, hd if cfg.first else None, bt)
+                parts_ = nets.train_losses(model, h, c, yy, size, hd if cfg.first else None, bt, original=original)
                 win_loss, pick_ce, ban_ce = parts_["win"], parts_["pick"], parts_["ban"]
                 loss = win_loss + cfg.lam * pick_ce if pick_ce is not None else win_loss
                 if ban_ce is not None:

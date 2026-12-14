@@ -52,6 +52,28 @@ def test_follow_check():
     assert -1 <= f["all"]["real_gain"] <= 1
 
 
+def test_follow_check_clusters_turns_by_match(monkeypatch):
+    ds, adv, _ = _setup()
+    rows = np.arange(20)
+    ds.first_wins[rows] = rows % 2
+    # 每场六个回合，先手方三次都命中第一名，后手方都没命中。双方的胜负互补。
+    moves = iter(audit.actual_move(ds, r, n) for r in rows for n in audit.TURN_STARTS)
+
+    def advise(st, side, budget):
+        move = next(moves)
+        return {"win": 0.5, "recommend": [{"heroes": move, "now": 0.5}] if side == "F" else []}
+
+    monkeypatch.setattr(adv, "advise", advise)
+    monkeypatch.setattr(adv, "win", lambda states: [0.5])
+    f = audit.follow_check(adv, ds, rows, budget=0.5)
+    assert f["all"]["n"] == 6 * len(rows)
+    assert f["all"]["se"] == pytest.approx(0)
+    for group in ("top1", "in_top8", "not_in_top8"):
+        assert f[group]["n"] == 3 * len(rows)
+        assert f[group]["se"] == pytest.approx(0.5 / np.sqrt(len(rows)))
+        assert f[group]["se"] > 1.5 * 0.5 / np.sqrt(f[group]["n"])
+
+
 def test_ban_check():
     ds, adv, rows = _setup()
     b = audit.ban_check(adv, ds, rows)  # 假模型没有后禁头：两列都是整体后禁率

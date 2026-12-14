@@ -211,8 +211,9 @@ class FactorizationMachine(nn.Module):
         uf, us, wf, ws = mf @ u, ms @ u, mf @ w, ms @ w
         return out + (uf * ws).sum(-1) - (us * wf).sum(-1)
 
-    def predict(self, heroes, ctx):
-        mf, ms = self._members(heroes)
+    def predict(self, heroes, ctx, original=None):
+        # 同队可能有多人被换成 UNK。用原编号确定谁离场，强度和成对项仍用替换后的编号。
+        mf, ms = self._members(heroes if original is None else original)
         score = self._score(heroes, mf, ms, self.strength, self.v, self.u, self.w)
         if self.post_params is not None:  # 后禁后那一列换成另一套参数算的（12 列都算一遍再选，导出 ONNX 简单）
             p = self.post_params
@@ -372,9 +373,9 @@ class DraftTransformer(nn.Module):
             hb, hw = hb.detach(), hw.detach()
         return win, pick, self.ban(hb, heroes[:, encode.PICK_POS:encode.PICK_POS + encode.N_PICKS], hw)
 
-    def predict(self, heroes, ctx, ban: bool = False):
+    def predict(self, heroes, ctx, ban: bool = False, **kwargs):
         """→ (win [B, 12(, 3)], pick [B, 10, V])；ban=True 时再加 ban_logits [B, 10]（没有后禁头是 None）。"""
-        out = self(heroes, ctx)
+        out = self(heroes, ctx, **kwargs)
         win, pick = out[0][:, STATE_POS.to(out[0].device)], out[1][:, PICK_STATE_POS.to(out[1].device)]
         return (win, pick, out[2] if len(out) > 2 else None) if ban else (win, pick)
 
@@ -395,9 +396,9 @@ class HybridTransformer(DraftTransformer):
         place[torch.arange(encode.N_STATES), STATE_POS] = 1.0
         self.register_buffer("place", place, persistent=False)  # [12, 17]：局面 → 读出位置
 
-    def forward(self, heroes: torch.Tensor, ctx: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    def forward(self, heroes: torch.Tensor, ctx: torch.Tensor, original=None) -> tuple[torch.Tensor, ...]:
         out = super().forward(heroes, ctx)
-        wide, _ = self.fm.predict(heroes, ctx)
+        wide, _ = self.fm.predict(heroes, ctx, original=original)
         if self.first_heads:  # wide [B, 12, 3] → 各自的读出位置 [B, 17, 3]
             return (out[0] + torch.matmul(self.place.T, wide), *out[1:])
         return (out[0] + wide @ self.place, *out[1:])
@@ -489,7 +490,7 @@ def losses(model: nn.Module, heroes, ctx, y, size: int, head: torch.Tensor | Non
 
 def ban_targets(heroes: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """heroes [B, 17] → 被禁的是这一方可禁 4 手里的第几个 [B, 2]（先手方 / 后手方）和这个标签能不能用 [B, 2]。
-    要在把英雄换成 UNK 之前算（训练时的随机 UNK 会让 15 / 16 和选秀那一手对不上）。被禁的没填（PAD）、
+    在随机替换成 UNK 之前用原始英雄编号算标签。被禁的没填（PAD）、
     不在可禁的 4 手里、或 4 手里不止一个对得上（都是 UNK）的不算。"""
     picks = heroes[:, encode.PICK_POS:encode.PICK_POS + encode.N_PICKS]
     cand = picks[:, BAN_CAND.to(heroes.device)]  # [B, 2, 4]
@@ -512,13 +513,14 @@ def ban_loss(ban_logits: torch.Tensor, tgt: torch.Tensor, ok: torch.Tensor) -> t
 
 
 def train_losses(model: nn.Module, heroes, ctx, y, size: int, head: torch.Tensor | None = None,
-                 ban: tuple[torch.Tensor, torch.Tensor] | None = None) -> dict[str, torch.Tensor | None]:
+                 ban: tuple[torch.Tensor, torch.Tensor] | None = None, *, original=None) -> dict[str, torch.Tensor | None]:
     """训练一步的各项损失：win（`win_loss_of`）、pick（选人交叉熵，没有选人头时 None）、ban（后禁交叉熵，
-    没有后禁头或没给标签时 None）。ban 是 `ban_targets` 的结果（在换 UNK 之前算的）。"""
+    没有后禁头或没给标签时 None）。original 是换 UNK 前的英雄编号，ban 是用原编号算的 `ban_targets`。"""
+    kwargs = {"original": original} if isinstance(model, (FactorizationMachine, HybridTransformer)) else {}
     if getattr(model, "has_ban", False):
-        win, pick, ban_logits = model.predict(heroes, ctx, ban=True)
+        win, pick, ban_logits = model.predict(heroes, ctx, ban=True, **kwargs)
     else:
-        (win, pick), ban_logits = model.predict(heroes, ctx), None
+        (win, pick), ban_logits = model.predict(heroes, ctx, **kwargs), None
     out: dict[str, torch.Tensor | None] = {"win": win_loss_of(win, y, head), "pick": None, "ban": None}
     if pick is not None:
         pick = pick.masked_fill(~pick_available(heroes, size), NEG)
