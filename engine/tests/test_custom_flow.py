@@ -446,3 +446,93 @@ def test_log_uses_friendly_template_names(tmp_path, detector, caplog):
     assert "第 1 步：点击模板「大厅左侧「圣域」文字」" in caplog.text
     assert "第 3 步：等模板「圣域标题」或「左上角返回」出现" in caplog.text
 
+
+
+# ---------------------------------------------------------------- 识别器隔离、静止超时、统计写入（FX-02）
+
+
+def test_scene_steps_ignore_scenes_of_other_modules(tmp_path, detector):
+    """同一会话里日常跑过（共享识别器里有日常的商店页签场景）：流程的「等界面：商店」「在商店」照样认得商店。"""
+    from e7helper.modules.daily import shop as daily_shop
+
+    daily_shop.register(detector, "daily:")
+    assert detector.detect(load_fixture("daily_shop_general")).scene != "shop"  # 共享识别器里商店已被日常场景抢先
+    sim = GameSim("daily_shop_general")
+    flow = _flow([
+        {"type": "wait_scene", "scene": "shop", "timeout": 3},
+        {"type": "if", "condition": {"kind": "scene", "scene": "shop"},
+         "then": [{"type": "end", "success": True, "message": "在商店"}],
+         "else": [{"type": "end", "success": False, "message": "不在商店"}]},
+    ])
+    result = _run(sim, tmp_path, detector, flow)
+    assert result.status is TaskStatus.SUCCEEDED, result.error
+    assert _history()[0]["message"] == "在商店"
+
+
+def test_guard_popups_stay_out_of_shared_detector(tmp_path, detector):
+    """流程的防护弹窗只在本次运行里生效：跑完后共享识别器里的确认框仍是内置的 confirm（别的模块照常处理）。"""
+    assert _run(GameSim("lobby"), tmp_path, detector, _flow(NAV)).ok
+    assert not [p.name for p in detector.popups if p.name.startswith("flow_guard")]
+    assert detector.detect(load_fixture("lobby_exit_confirm")).popup == "confirm"
+
+
+@pytest.mark.parametrize("on_missing", ["skip", "stop"])
+def test_wait_scene_never_settles(tmp_path, detector, on_missing):
+    """认出界面后画面一直在动：按「找不到就跳过」的设定处理，不抛 WaitTimeout（错误不再是 traceback）。"""
+    sim = GameSim("lobby")
+    sim.animating = 10**6  # 画面永远在动
+    flow = _flow([
+        {"type": "wait_scene", "scene": "lobby", "timeout": 1, "on_missing": on_missing},
+        {"type": "tap_point", "x": 800, "y": 120},
+    ])
+    result = _run(sim, tmp_path, detector, flow)
+    if on_missing == "skip":
+        assert result.status is TaskStatus.SUCCEEDED, result.error
+        assert len(sim.taps) == 1
+    else:
+        assert result.status is TaskStatus.FAILED
+        assert result.error.startswith("第 1 步：认出「") and "画面没有静止" in result.error
+        assert "Traceback" not in result.error and not sim.taps
+
+
+def test_stats_write_is_atomic(tmp_path, monkeypatch):
+    """stats.json 先写临时文件再替换：替换失败时旧文件不变、不留临时文件；每次的临时文件名不同。"""
+    import os
+
+    from e7helper.modules import custom_flow as cf
+
+    path = tmp_path / "stats.json"
+    path.write_text('{"runs": 5}', encoding="utf-8")
+    real_replace = os.replace
+    used = []
+
+    def recording(src, dst):
+        used.append(os.path.basename(src))
+        real_replace(src, dst)
+
+    monkeypatch.setattr(cf.os, "replace", recording)
+    cf._write_atomic(path, '{"runs": 6}')
+    cf._write_atomic(path, '{"runs": 7}')
+    assert json.loads(path.read_text(encoding="utf-8")) == {"runs": 7}
+    assert len(used) == 2 and used[0] != used[1] and all(n.startswith("stats.json.") for n in used)
+
+    def failing(src, dst):
+        raise OSError("磁盘满了")
+
+    monkeypatch.setattr(cf.os, "replace", failing)
+    with pytest.raises(OSError):
+        cf._write_atomic(path, '{"runs": 8}')
+    monkeypatch.setattr(cf.os, "replace", real_replace)
+    assert json.loads(path.read_text(encoding="utf-8")) == {"runs": 7}
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["stats.json"]
+
+
+def test_corrupt_stats_restart(tmp_path, detector):
+    """stats.json 损坏（写到一半被结束）时从空统计重新开始，之后照常累加。"""
+    path = paths.module_data_dir("custom_flow") / "stats.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"runs": 3, "succ', encoding="utf-8")
+    flow = _flow(NAV)
+    assert _run(GameSim("lobby"), tmp_path, detector, flow).ok
+    stats = json.loads(path.read_text(encoding="utf-8"))
+    assert stats["runs"] == 1 and stats["succeeded"] == 1 and stats["flows"][flow.id]["runs"] == 1
