@@ -18,7 +18,7 @@ export const STATUS_COLOR: Record<string, string> = {
 
 /** 这个功能最近几次运行（经 GUI / 计划启动的）。 */
 export function RecentRuns({ moduleId, limit = 6 }: { moduleId: string; limit?: number }) {
-  const { data } = useQuery({ queryKey: qk.history(moduleId), queryFn: () => api().history(limit, moduleId) });
+  const { data } = useQuery({ queryKey: qk.history(moduleId, limit), queryFn: () => api().history(limit, moduleId) });
   if (!data) return null;
   if (data.length === 0) return <p className="py-1 text-sm text-muted">还没有运行过。</p>;
   return (

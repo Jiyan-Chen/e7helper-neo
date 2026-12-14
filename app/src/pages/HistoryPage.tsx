@@ -13,11 +13,13 @@ import { dayTime, formatElapsed } from "@/lib/time";
 import { cn } from "@/lib/utils";
 import { moduleUI, visibleModules } from "@/modules/registry";
 
+const HISTORY_LIMIT = 100;
+
 /** 运行记录：经助手启动的任务（手动或计划），新的在前。 */
 export function HistoryPage() {
   const [filter, setFilter] = useState<string | undefined>(undefined);
   const { data: modules } = useModules();
-  const { data, isLoading } = useQuery({ queryKey: qk.history(filter), queryFn: () => api().history(100, filter) });
+  const { data, isLoading } = useQuery({ queryKey: qk.history(filter, HISTORY_LIMIT), queryFn: () => api().history(HISTORY_LIMIT, filter) });
   const list = visibleModules(modules ?? []);
   const flowNames = useFlowNames();
 

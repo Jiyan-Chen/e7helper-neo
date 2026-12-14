@@ -142,15 +142,24 @@ const MARK_H = 36; // 柱子上方放商品图标的高度（最多两个）
 const MARK_ITEMS = ITEMS.filter((it) => it.units); // 图上只标书签和奖牌
 
 /** 每天（或每周）刷新次数的柱状图，柱子上方标出那天买到的书签 / 奖牌；悬停看明细。 */
-function Chart({ bars, weekly }: { bars: Bucket[]; weekly: boolean }) {
+export function Chart({ bars, weekly }: { bars: Bucket[]; weekly: boolean }) {
   const [hover, setHover] = useState<number | null>(null);
-  const max = Math.max(1, ...bars.map((b) => b.refreshes));
+  const max = Math.max(0, ...bars.map((b) => b.refreshes));
   const every = Math.ceil(bars.length / 8);
   const h = hover === null ? null : bars[hover];
+  const title = weekly ? "每周刷新次数" : "每天刷新次数";
+  if (max === 0) {
+    return (
+      <div className="rounded-[10px] bg-black/25 px-3 py-2">
+        <div className="mb-1 text-xs text-muted">{title}</div>
+        <p className="py-6 text-center text-sm text-muted">这段时间没有刷新。</p>
+      </div>
+    );
+  }
   return (
     <div className="rounded-[10px] bg-black/25 px-3 pt-2 pb-1.5">
       <div className="mb-1 flex text-xs text-muted">
-        <span>{weekly ? "每周刷新次数" : "每天刷新次数"}</span>
+        <span>{title}</span>
         <span className="num ml-auto">最多 {max}</span>
       </div>
       <div className="relative" onMouseLeave={() => setHover(null)}>

@@ -11,9 +11,16 @@ import type { Schedule, SchedulesSnapshot } from "@/lib/types";
 import type { ModuleExtraProps } from "../types";
 
 export const CONTINUOUS_NAME = "持续收菜";
+/** 计划上的标记：只认带它的那条，玩家在计划页自己建的同类计划不算 */
+export const CONTINUOUS_TAG = "daily.continuous";
+
+/** 加标记之前建的持续收菜：没标记、按游戏时间触发、名字没改过 */
+const isLegacy = (s: Schedule) =>
+  !s.tag && s.module === "daily" && s.trigger.type === "module" && s.name === CONTINUOUS_NAME;
 
 export function findContinuous(snap: SchedulesSnapshot | undefined): Schedule | undefined {
-  return snap?.schedules.find((s) => s.module === "daily" && s.trigger.type === "module");
+  const list = snap?.schedules ?? [];
+  return list.find((s) => s.tag === CONTINUOUS_TAG && s.module === "daily") ?? list.find(isLegacy);
 }
 
 /** 设置改了以后，把新设置同步到持续收菜的计划里（计划里存的是配置快照）。 */
@@ -22,7 +29,7 @@ export async function syncContinuous(config: Record<string, unknown>) {
   const s = findContinuous(snap);
   if (!s) return;
   try {
-    await api().updateSchedule(s.id, { config: runConfig(config) });
+    await api().updateSchedule(s.id, { config: runConfig(config), tag: CONTINUOUS_TAG });
     void queryClient.invalidateQueries({ queryKey: qk.schedules });
   } catch (e) {
     toast(`持续收菜没有跟着更新：${errorMessage(e)}`, "error");
@@ -40,11 +47,13 @@ export function Continuous({ config }: ModuleExtraProps) {
   const toggle = async (v: boolean) => {
     setBusy(true);
     try {
-      if (s) await api().updateSchedule(s.id, v ? { enabled: true, config: runConfig(config) } : { enabled: false });
+      // 旧版建的计划顺手补上标记
+      if (s) await api().updateSchedule(s.id, v ? { enabled: true, config: runConfig(config), tag: CONTINUOUS_TAG } : { enabled: false, tag: CONTINUOUS_TAG });
       else if (v)
         await api().createSchedule({
           module: "daily",
           name: CONTINUOUS_NAME,
+          tag: CONTINUOUS_TAG,
           trigger: { type: "module", min_interval_minutes: 10 },
           config: runConfig(config),
         });

@@ -12,7 +12,8 @@ export const qk = {
   module: (id: string) => ["module", id] as const,
   timers: (id: string) => ["timers", id] as const,
   stats: (id: string) => ["stats", id] as const,
-  history: (module?: string) => ["history", module ?? "*"] as const,
+  /** 条数不同的列表分开缓存（模块页「最近运行」和运行记录页条数不同）；前缀 ["history"] 用来整体失效 */
+  history: (module: string | undefined, limit: number) => ["history", module ?? "*", limit] as const,
   schedules: ["schedules"] as const,
   instances: ["instances"] as const,
   flows: ["flows"] as const,

@@ -1,5 +1,6 @@
 """定时调度（离线）：时钟可注入，手动调用 tick()，任务用不点游戏的假模块。"""
 
+import json
 import threading
 from datetime import UTC, datetime, timedelta
 
@@ -424,6 +425,23 @@ def test_persistence(env, tmp_path, detector):
     assert again.paused is True
     s = again.schedules[sid]
     assert s.name == "持久化" and s.state.last_status == "succeeded" and s.state.running_task is None
+
+
+def test_tag_kept_and_old_files_load(env):
+    """tag（界面认计划用，例如持续收菜）：新建、只改别的字段、重新加载都保留；旧文件没有 tag 照常读。"""
+    engine, sched, clock, _ = env
+    sid = sched.create(_spec(name="持续收菜", tag="daily.continuous"))["id"]
+    other = sched.create(_spec(name="自己建的"))["id"]
+    assert sched.get(other)["tag"] is None
+    assert sched.update(sid, {"enabled": False})["tag"] == "daily.continuous"
+    assert Scheduler(engine, clock=clock).schedules[sid].tag == "daily.continuous"
+
+    data = json.loads(sched.path.read_text(encoding="utf-8"))
+    for raw in data["schedules"]:
+        raw.pop("tag")  # 模拟加 tag 之前写的文件
+    sched.path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    again = Scheduler(engine, clock=clock)
+    assert set(again.schedules) == {sid, other} and again.schedules[sid].tag is None
 
 
 def test_scheduler_thread_runs(env):
