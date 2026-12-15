@@ -197,7 +197,8 @@ class Hub:
                                        timeout=timeout, source="ws")
 
     async def _stop_task(self, client, msg):
-        return {"stopped": self.services.engine.stop_task()}
+        # 同时清空排队；要拿调度器的锁，放到线程里
+        return {"stopped": await asyncio.to_thread(self.services.scheduler.emergency_stop)}
 
     async def _run_schedule(self, client, msg):
         return await asyncio.to_thread(self.services.scheduler.run_now, str(msg.get("schedule")))

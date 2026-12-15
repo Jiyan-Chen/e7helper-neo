@@ -308,7 +308,7 @@ def _core_router(services: Services) -> APIRouter:
 
     @r.post("/tasks/stop", tags=["任务"], summary="急停当前任务")
     def stop_task() -> dict:
-        return {"stopped": engine.stop_task()}
+        return {"stopped": scheduler.emergency_stop()}  # 同时清空排队
 
     @r.get("/tasks/history", tags=["任务"], summary="经 API 启动的任务记录（新的在前）")
     def task_history(limit: int = Query(50, ge=0, le=200), module: str | None = None) -> list[dict]:

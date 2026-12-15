@@ -1,16 +1,21 @@
 """定时调度：按计划反复启动任务模块（B08）。
 
 计划存在 `<数据目录>/schedules.json`。每条计划有三种触发方式：
-- `interval`：每隔 N 分钟，从**上次结束**（或跳过）算起；新建 / 重新启用后立即跑第一次。
+- `interval`：每隔 N 分钟，从**上次结束**（或跳过）算起；新建后立即跑第一次。
+  停用后重新启用不会立即跑，仍按上次结束加间隔算（停用期间已经过了一个间隔的，启用后马上跑）。
 - `daily`：每天北京时间固定时刻（固定 UTC+8，中国没有夏令时；Windows 上 zoneinfo 还要另装 tzdata）。
 - `module`：由模块的 `TaskModule.next_due()` 决定（例如 daily：重置后跑一次，精灵之森到时间再跑），
   两次运行之间至少隔 min_interval_minutes；连续失败时这个间隔按 2 的幂增大。
 
 规则：
 - 服务没开的时候错过的时刻，启动后只补跑一次（下一次从这次运行算起）。
+- 改了每日时刻或间隔：按新设置算出的下次时间如果已经过了，就从修改的那一刻往后算，不补跑这个错过的时刻；
+  还没到的照常按上次结束算（例如 10:00 结束、10:25 把 60 分钟改成 30 分钟，10:30 跑）。
 - 到点时有任务在跑：`on_busy="queue"`（默认）排队，空闲后按入队先后启动；排队超过 max_wait_minutes 就放弃这一次。
   `on_busy="skip"` 直接跳过。每条计划最多排一个。
-- 到点时设备没连上：先试着连一次，连不上就跳过。
+- 到点（或排队轮到）时设备没连上、或者连接已失效（MuMu 被关掉或重启）：先试着连一次，连不上就跳过，不计失败。
+- 急停时清空排队：排队的计划这一次跳过，等各自的下次触发时间再跑。
+- 修改正在排队的计划会取消排队，按修改后的下次时间来。
 - 计划的 config 是完整配置（新建时不给就复制模块保存的配置）；调度器不改 dry_run。
 - 连续失败（failed / stuck / timeout）3 次自动停用这条计划；用户急停（stopped）不计。
 - 总开关 pause / resume 只影响触发，不影响正在跑的任务。
@@ -83,7 +88,7 @@ class ScheduleState(BaseModel):
 
     created: datetime
     next_run: datetime | None = None
-    last_attempt: datetime | None = None  # 上次运行结束或跳过的时间：下一次从这里算
+    last_attempt: datetime | None = None  # 上次运行结束或跳过（或改触发方式）的时间：下一次从这里算
     last_started: datetime | None = None
     last_ended: datetime | None = None
     last_status: str | None = None
@@ -227,13 +232,17 @@ class Scheduler:
                 raise ApiError(422, "invalid_schedule", "计划不合法", validation_detail(e)) from e
             spec = self._normalize(spec)
             was_enabled = s.enabled
+            trigger_changed = spec.trigger != s.trigger
             for k, v in spec.model_dump().items():
                 setattr(s, k, getattr(spec, k) if k == "trigger" else v)
             if not was_enabled and s.enabled:
                 s.state.failures = 0
-            if not s.enabled:
-                s.state.queued_since = None
-            self._refresh(self.clock())
+            s.state.queued_since = None  # 改过的计划不再按旧的排队，按新的 next_run 来
+            now = self.clock()
+            if trigger_changed and self._missed_by_edit(s, now):
+                # 从修改的那一刻往后算：例如每日 10:00 改成 18:00，不会因为「昨天 18:00 错过了」立刻补跑
+                s.state.last_attempt = now
+            self._refresh(now)
         self.save()
         self._publish(s, "updated")
         return self.get(sid)
@@ -256,12 +265,24 @@ class Scheduler:
         log.info("调度器已%s", "暂停" if paused else "恢复")
         return self.snapshot()
 
+    def emergency_stop(self) -> bool:
+        """急停：停当前任务，并清空排队（这一次跳过，等各自的下次触发时间）。返回是否有任务被停。"""
+        with self._lock:  # 持锁：清空排队和停任务之间 tick 插不进来
+            stopped = self.engine.stop_task()
+            now = self.clock()
+            for s in self.schedules.values():
+                if s.state.queued_since:
+                    self._skip(s, now, "急停，这次跳过")
+        return stopped
+
     def run_now(self, sid: str) -> dict:
         """立即跑一次（不看触发时间）；有任务在跑返回 409。"""
         with self._lock:
             s = self._get(sid)
             if s.state.running_task:
                 raise ApiError(409, "busy", "这条计划的任务正在运行")
+            if not self.engine.busy and not self.engine.device_ready():
+                self.engine.connect()  # 没连上或连接已失效：连一次，连不上直接报给用户
             return self._start(s, self.clock(), manual=True)
 
     # ------------------------------------------------------------ 计算下次时间
@@ -292,6 +313,13 @@ class Scheduler:
             due = max(due, st.last_attempt + gap)
         return due
 
+    def _missed_by_edit(self, s: Schedule, now: datetime) -> bool:
+        """改了每日时刻 / 间隔后，按新设置算出的下次时间已经过了（新建后还没跑过的 interval 除外：它本来就该立即跑）。"""
+        if s.trigger.type == "daily" or (s.trigger.type == "interval" and s.state.last_attempt is not None):
+            due = self._next_run(s, now)
+            return due is not None and due <= now
+        return False
+
     def _refresh(self, now: datetime) -> None:
         for s in self.schedules.values():
             s.state.next_run = self._next_run(s, now)
@@ -318,22 +346,29 @@ class Scheduler:
                     self._skip(s, now, f"排队超过 {s.max_wait_minutes:g} 分钟")
                 elif not self.engine.busy:
                     s.state.queued_since = None
-                    self._start(s, now)
+                    if self._ensure_device(s, now):
+                        self._start(s, now)
 
     def _fire(self, s: Schedule, now: datetime) -> None:
-        if self.engine.runtime is None:
-            try:
-                self.engine.connect()
-            except ApiError as e:
-                self._skip(s, now, e.message)
-                return
         if self.engine.busy:
             if s.on_busy == "skip":
                 self._skip(s, now, "有任务在运行")
             else:
                 self._queue(s, now)
             return
-        self._start(s, now)
+        if self._ensure_device(s, now):
+            self._start(s, now)
+
+    def _ensure_device(self, s: Schedule, now: datetime) -> bool:
+        """开始任务前确认设备可用：没连上或连接已失效就连一次，连不上按跳过处理（不计失败）。"""
+        if self.engine.device_ready():
+            return True
+        try:
+            self.engine.connect()
+        except ApiError as e:
+            self._skip(s, now, e.message)
+            return False
+        return True
 
     def _queue(self, s: Schedule, now: datetime) -> None:
         s.state.queued_since = now
@@ -361,10 +396,10 @@ class Scheduler:
             if e.code == "busy" and s.on_busy == "queue":
                 self._queue(s, now)
                 return {}
-            # 配置不合法、设备断了、setup 失败：按失败计
+            # 配置不合法、设备断了、setup 失败：按失败计（先计数，_skip 里的保存才带上它）
             s.state.last_status = TaskStatus.FAILED.value
-            self._skip(s, now, e.message)
             self._count_failure(s)
+            self._skip(s, now, e.message)
             return {}
         s.state.running_task = rec["id"]
         s.state.last_started = now

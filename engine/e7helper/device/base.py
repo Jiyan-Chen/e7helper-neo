@@ -16,6 +16,9 @@ class DeviceError(RuntimeError):
 
 
 class Device(ABC):
+    # 底层连接已失效（例如 MuMu 实例被关掉或重启），要重新连接才能再用。由子类在操作失败时置位。
+    lost: bool = False
+
     @property
     @abstractmethod
     def name(self) -> str: ...
@@ -41,6 +44,10 @@ class Device(ABC):
     def input_text(self, text: str) -> None:
         """往当前获得焦点的输入框里打字（B12：换世界频道要输入频道号）。"""
         raise DeviceError(f"{self.name} 不支持输入文字")
+
+    def probe(self) -> bool:
+        """快速检查连接是否还有效（不截整帧）；发现失效时把 lost 置位。返回 not lost。"""
+        return not self.lost
 
     def close(self) -> None:  # noqa: B027 - 可选覆盖
         pass

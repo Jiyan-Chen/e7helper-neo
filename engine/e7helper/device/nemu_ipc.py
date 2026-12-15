@@ -110,15 +110,20 @@ class NemuIpc:
             raise NemuIpcError(f"截图失败（ret={ret}）")
         return rgba_flipped_to_bgr(self._buf)
 
+    # 触控接口成功时返回 0。实测实例关掉或重启后旧句柄的 touch_down 返回 4、touch_up 返回 1（点击不生效）
     def touch_down(self, x: int, y: int) -> None:
         with self._lock:
             self._check_open()
-            self._lib.nemu_input_event_touch_down(self._handle, self.display_id, int(x), int(y))
+            ret = self._lib.nemu_input_event_touch_down(self._handle, self.display_id, int(x), int(y))
+        if ret != 0:
+            raise NemuIpcError(f"触控按下失败（ret={ret}）")
 
     def touch_up(self) -> None:
         with self._lock:
             self._check_open()
-            self._lib.nemu_input_event_touch_up(self._handle, self.display_id)
+            ret = self._lib.nemu_input_event_touch_up(self._handle, self.display_id)
+        if ret != 0:
+            raise NemuIpcError(f"触控抬起失败（ret={ret}）")
 
     def tap(self, x: int, y: int, duration: float = 0.05) -> None:
         self.touch_down(x, y)
