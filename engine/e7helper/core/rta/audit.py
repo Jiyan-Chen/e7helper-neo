@@ -177,10 +177,17 @@ def selfplay(adv: Advisor, ds: Dataset, rows: np.ndarray, seed: int, progress: P
     return out
 
 
+def _cluster_se(rows: np.ndarray, values: np.ndarray) -> tuple[float, int]:
+    """逐样本均值的标准误和对局数。同一场的残差先加总，再在对局之间算方差。"""
+    _, inv = np.unique(rows, return_inverse=True)
+    dev = np.bincount(inv, weights=values - values.mean())
+    return float(np.sqrt((dev ** 2).sum())) / len(values), len(dev)
+
+
 def follow_check(adv: Advisor, ds: Dataset, rows: np.ndarray, budget: float, progress: Progress = None) -> dict:
     """adv 应该用切分模型（没见过测试期）。每一手记三样（都是这一手出手方的视角）：实际胜负 − 选之前的模型胜率
     （实际兑现的提升）、模型对这一手的原始提升（选之后 − 选之前）、推荐里这一项的提升（`now` − 选之前，扣过高估的）。"""
-    groups: dict[str, list[tuple[float, float, float]]] = {"in_top8": [], "not_in_top8": [], "top1": [], "all": []}
+    groups: dict[str, list[tuple[int, float, float, float]]] = {"in_top8": [], "not_in_top8": [], "top1": [], "all": []}
     for i, row in enumerate(rows):
         for n in TURN_STARTS:
             st = ds.state(int(row), n)
@@ -192,7 +199,7 @@ def follow_check(adv: Advisor, ds: Dataset, rows: np.ndarray, budget: float, pro
             after = float(sim.my_win(adv.win([ds.state(int(row), n + rules.left_in_turn(n))])[0], side))
             raw = after - out["win"]
             rec = out["recommend"][sets.index(real)] if real in sets else None
-            item = (won - out["win"], raw, (rec["now"] - out["win"]) if rec else float("nan"))
+            item = (int(row), won - out["win"], raw, (rec["now"] - out["win"]) if rec else float("nan"))
             groups["all"].append(item)
             groups["in_top8" if rec else "not_in_top8"].append(item)
             if sets and real == sets[0]:
@@ -201,12 +208,12 @@ def follow_check(adv: Advisor, ds: Dataset, rows: np.ndarray, budget: float, pro
             progress("跟着推荐（切分模型）", i + 1, len(rows))
 
     def stat(xs):
-        a = np.array(xs, dtype=np.float64).reshape(-1, 3)
-        if not len(a):
+        if not xs:
             return {"n": 0}
-        real, raw, adj = a[:, 0], a[:, 1], a[:, 2]
-        se = float(real.std() / np.sqrt(len(a))) if len(a) > 1 else float("nan")
-        out = {"n": len(a), "real_gain": float(real.mean()), "se": se, "model_gain": float(raw.mean()),
+        rows, real, raw, adj = np.asarray(xs, dtype=np.float64).T
+        se, distinct = _cluster_se(rows, real)
+        out = {"n": len(xs), "real_gain": float(real.mean()), "se": se if distinct > 1 else float("nan"),
+               "model_gain": float(raw.mean()),
                "realized": float(real.mean() / raw.mean()) if abs(raw.mean()) > 1e-6 else float("nan")}
         if np.isfinite(adj).all():  # 只有实际选的在推荐里时才有「推荐给的提升」
             out["advised_gain"] = float(np.nanmean(adj))
@@ -343,9 +350,8 @@ def near_check(ds: Dataset, lineups: list[dict], adv: Advisor | None = None, pro
             return {"n": 0}
         won = won.astype(np.float64)
         p = float(won.mean())
-        _, inv = np.unique(row, return_inverse=True)
-        dev = np.bincount(inv, weights=won - p)
-        return {"n": n, "real": p, "ci": 1.96 * float(np.sqrt((dev ** 2).sum())) / n, "distinct": int(len(dev))}
+        se, distinct = _cluster_se(row, won)
+        return {"n": n, "real": p, "ci": 1.96 * se, "distinct": distinct}
 
     def test_rate(c: dict, sel: np.ndarray) -> dict:
         sel = sel & c["test"].astype(bool)

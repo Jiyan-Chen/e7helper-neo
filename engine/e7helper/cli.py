@@ -764,6 +764,39 @@ def rta_report(
 
 
 DatasetOpt = Annotated[Optional[Path], typer.Option("--dataset", "-d", help="快照路径，默认 datasets/ 里最新的")]
+RunDatasetOpt = Annotated[Optional[Path], typer.Option("--dataset", "-d", help="快照路径，默认用模型训练时的快照")]
+
+
+def _recorded_dataset(source: str | None, owner: str) -> Path:
+    if not source:
+        _fail(f"{owner} 没有记录训练快照，请显式指定 --dataset")
+        raise typer.Exit(2)
+    path = Path(source)
+    if not path.is_file():
+        _fail(f"找不到 {owner} 的训练快照 {path}，请显式指定 --dataset")
+        raise typer.Exit(2)
+    return path
+
+
+def _run_dataset(run: Path, cfg: dict | None = None) -> Path:
+    if cfg is None:
+        config = run / "config.json"
+        if config.is_file():
+            cfg = json.loads(config.read_text(encoding="utf-8"))
+        else:
+            _, _, ckpt = _train_mod("fit").load_run(run)
+            cfg = ckpt["config"]
+    return _recorded_dataset(cfg.get("dataset"), run.name)
+
+
+def _audit_dataset() -> Path:
+    from e7helper.core.rta import model, search
+    from e7helper.core.rta.dataset import default_dir
+
+    meta = model.bundled_dir() / search.SECOND_DIR / model.META_FILE
+    info = json.loads(meta.read_text(encoding="utf-8")) if meta.is_file() else {}
+    source = (info.get("dataset") or {}).get("source")
+    return _recorded_dataset(str(default_dir() / source) if source else None, "切分模型")
 
 
 def _latest_dataset(path: Path | None) -> Path:
@@ -999,7 +1032,7 @@ def rta_eval(
                           help="比较用的冻结速度表，默认随包的")] = None,
     new: Annotated[str, typer.Option("--new", help="新英雄（编号 / 中文名，逗号分隔）：另分含 / 不含她们的子集")] = "",
     as_json: Annotated[bool, typer.Option("--json", help="输出 JSON")] = False,
-    dataset: DatasetOpt = None,
+    dataset: RunDatasetOpt = None,
 ) -> None:
     """在快照的测试集上评估、对比多个 run（B14b）：胜率按局面 / 子集、选人对比热度基线。结果另存 run/eval-<split>.json。"""
     from e7helper.core.data import heroes as hero_db
@@ -1009,10 +1042,20 @@ def rta_eval(
     names = [n.strip() for n in new.replace("，", ",").split(",") if n.strip()]
     new_heroes = {n: _rta_code(hero_db(), n) for n in names}
     ev = _train_mod("evaluate")
-    ds = Dataset.load(_latest_dataset(dataset))
     reference = speed.load(speed_table) if speed_table else None
-    results = [ev.evaluate_run(_run_dir(r), ds, split, device, speed_table=reference, new=new_heroes)
-               for r in runs]
+    results = []
+    loaded = None
+    for name in runs:
+        run = _run_dir(name)
+        path = dataset or _run_dataset(run)
+        if path != loaded:
+            ds = Dataset.load(path)
+            loaded = path
+        try:
+            results.append(ev.evaluate_run(run, ds, split, device, speed_table=reference, new=new_heroes))
+        except ValueError as e:
+            _fail(f"{run.name}：{e}")
+            raise typer.Exit(2) from None
     if as_json:
         console.print_json(data=results)
         return
@@ -1069,7 +1112,7 @@ def rta_export(
     out: Annotated[Optional[Path], typer.Option("--out", "-o", help="输出目录，默认随包的 assets/data/rta/")] = None,
     metrics_from: Annotated[Optional[str], typer.Option("--metrics-from", help="测试指标取自这个 run 的 eval-test.json（全量重训的模型自己没有测试集）")] = None,
     parity: Annotated[int, typer.Option("--parity", help="parity 样例几个局面")] = 48,
-    dataset: DatasetOpt = None,
+    dataset: RunDatasetOpt = None,
 ) -> None:
     """导出随包模型（B14b）：model.onnx + meta.json + parity.json，并核对 onnxruntime 和 torch 一致。"""
     import numpy as np
@@ -1080,11 +1123,11 @@ def rta_export(
 
     fit = _train_mod("fit")
     export = _train_mod("export")
-    path = _latest_dataset(dataset)
-    ds = Dataset.load(path)
     run_dir = _run_dir(run)
     model, vocab, ckpt = fit.load_run(run_dir)
     cfg = ckpt["config"]
+    path = dataset or _run_dataset(run_dir, cfg)
+    ds = Dataset.load(path)
     if cfg["model"] not in ("transformer", "hybrid"):
         _fail("只有 transformer / hybrid 能导出 ONNX")
         raise typer.Exit(2)
@@ -1725,7 +1768,7 @@ def rta_audit(
     parts: Annotated[str, typer.Option("--parts", help="跑哪几项：rare,selfplay,follow,ban,near")] = "rare,selfplay,follow,ban,near",
     seed: Annotated[int, typer.Option("--seed", help="随机种子")] = 0,
     out: Annotated[Optional[Path], typer.Option("--out", "-o", help="结果 JSON，默认 F:\\e7helper-data\\rta\\audit\\<时间>.json")] = None,
-    dataset: DatasetOpt = None,
+    dataset: RunDatasetOpt = None,
 ) -> None:
     """选秀推荐的验收统计（B14c，开发用，要训练快照）：冷门比例、用时、自对弈会不会推到极端、跟着推荐的实际胜率；
     B14i2 加后禁预测命中、自对弈阵容的近邻核对（新加的两项另用随机数，前三项抽的对局和以前一样）。"""
@@ -1736,7 +1779,7 @@ def rta_audit(
     from e7helper.core.rta import model as rmodel
     from e7helper.core.rta.dataset import Dataset
 
-    ds = Dataset.load(_latest_dataset(dataset))
+    ds = Dataset.load(dataset or _audit_dataset())
     adv = _rta_advisor()
     rows = audit.test_rows(ds, max(matches, games, follow), np.random.default_rng(seed))
     want = {p.strip() for p in parts.split(",")}
