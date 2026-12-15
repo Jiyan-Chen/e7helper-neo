@@ -34,7 +34,7 @@ from e7helper.core.flows import (
     WaitTemplate,
 )
 from e7helper.core.geometry import Rect
-from e7helper.core.runtime import Controller, TaskFailed
+from e7helper.core.runtime import Controller, TaskFailed, WaitTimeout
 from e7helper.core.runtime.controller import SETTLE_FRAME_DIFF, SETTLE_TIME
 from e7helper.core.runtime.stuck import thumb_diff, thumbnail
 from e7helper.core.scene import SceneState
@@ -317,12 +317,16 @@ class FlowRunner:
 
     def _do_wait_scene(self, step: WaitScene, path: str) -> None:
         start = time.monotonic()
+        name = SCENE_NAMES.get(step.scene, step.scene)
         if self._poll(lambda f, s: True if s.is_(step.scene) else None, step.timeout) is None:
-            name = SCENE_NAMES.get(step.scene, step.scene)
             return self._missing(step, path, f"等了 {step.timeout:g} 秒没有回到「{name}」")
         # 认出界面后再等画面静止（淡入、列表飞入期间点击会被游戏忽略）
         left = max(1.0, step.timeout - (time.monotonic() - start))
-        self.ctl.wait_scene(step.scene, timeout=left, dismiss=False)
+        try:
+            self.ctl.wait_scene(step.scene, timeout=left, dismiss=False)
+        except WaitTimeout:
+            # 画面一直在动，或界面又被盖住：和「找不到」一样按 on_missing 处理（跳过 / 带步骤号失败）
+            self._missing(step, path, f"认出「{name}」后 {left:.0f} 秒内画面没有静止")
 
     # ------------------------------------------------------------ 控制
 
