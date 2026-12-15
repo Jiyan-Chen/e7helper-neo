@@ -86,6 +86,8 @@ export interface ScheduleSpec {
   timeout: number | null;
   on_busy: "queue" | "skip";
   max_wait_minutes: number;
+  /** 界面认计划用的标记（持续收菜是 daily.continuous）；玩家建的计划和旧计划没有 */
+  tag?: string | null;
 }
 
 export interface ScheduleState {

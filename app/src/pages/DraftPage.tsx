@@ -255,13 +255,14 @@ function HeroPicker({ draft, codes, priors, pool, preban, advice, onPick }: {
   const ranks = useMemo(() => {
     const m = new Map<string, number>();
     const add = (codes: string[]) => codes.forEach((c) => m.has(c) || m.set(c, m.size + 1));
-    if (isPreban && preban) add(preban.heroes.map((h) => h.code));
-    else if (advice?.turn === "mine") {
+    if (isPreban) {
+      if (target === "mine" && preban) add(preban.heroes.map((h) => h.code));
+    } else if (advice?.turn === "mine") {
       if (advice.heroes?.length) add(advice.heroes.map((h) => h.code));
       else (advice.recommend ?? []).forEach((r) => add(r.heroes));
     } else if (advice?.turn === "theirs") (advice.opponent?.likely ?? []).forEach((c) => add(c.heroes));
     return m;
-  }, [isPreban, preban, advice]);
+  }, [isPreban, target, preban, advice]);
 
   const used = taken(draft);
   const blocked = (code: string) => {
@@ -303,8 +304,9 @@ function HeroPicker({ draft, codes, priors, pool, preban, advice, onPick }: {
           )}
         </span>
       </HeroFilters>
-      <div className="min-h-0 flex-1 overflow-auto">
-        <HeroGrid heroes={shown} data={data} size={50} decor={decor} onPick={(h) => pickOne(h.code)} />
+      {/* 5 列各 60px 加 4 个 4px 间距共 316px，滚动条可以占用右内边距的一半。 */}
+      <div className="-mr-2 min-h-0 flex-1 overflow-auto">
+        <HeroGrid heroes={shown} data={data} size={46} decor={decor} onPick={(h) => pickOne(h.code)} />
       </div>
     </section>
   );

@@ -1,7 +1,7 @@
 // 实时状态：连接、设备、当前任务、调度器概况、场景、日志。数据来自 /ws 的 hello 和事件。
 import { create } from "zustand";
 import { Api, setApi } from "./api";
-import type { EngineConnection } from "./connection";
+import { type EngineConnection, resolveConnection } from "./connection";
 import { qk, queryClient } from "./query";
 import type { LogRecord, SceneInfo, Status, WsEvent } from "./types";
 import { EngineSocket, type SocketState } from "./ws";
@@ -105,6 +105,29 @@ function onEvent(e: WsEvent) {
   }
 }
 
+let recovering: Promise<void> | null = null;
+
+/**
+ * WS 连续连不上时调用：重新取连接信息（Tauri 侧会在引擎没了时重新拉起，或读 api.json 连别人起的引擎），
+ * 地址或 token 变了就整体换成新的连接。同一时间只跑一次。
+ */
+export function recoverEngine(): Promise<void> {
+  if (recovering) return recovering;
+  recovering = (async () => {
+    try {
+      const conn = await resolveConnection();
+      const cur = useEngine.getState().connection;
+      if (cur && cur.url === conn.url && cur.token === conn.token) return; // 还是原来的引擎：等 WS 自己重连
+      await startEngine(conn);
+    } catch {
+      /* 这次没拉起来：下次重连失败时再试 */
+    } finally {
+      recovering = null;
+    }
+  })();
+  return recovering;
+}
+
 /** 连接建立后调用一次：设置 REST 客户端、取最近日志、打开 WS。 */
 export async function startEngine(conn: EngineConnection) {
   const client = new Api(conn.url, conn.token);
@@ -124,6 +147,7 @@ export async function startEngine(conn: EngineConnection) {
     },
     onEvent,
     onState: (state) => useEngine.setState({ socket: state }),
+    onStale: () => void recoverEngine(),
   });
   socket.open();
 }

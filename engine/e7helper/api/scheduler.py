@@ -81,6 +81,8 @@ class ScheduleSpec(BaseModel):
     timeout: float | None = Field(None, gt=0, description="任务时限（秒）")
     on_busy: Literal["queue", "skip"] = "queue"
     max_wait_minutes: float = Field(30, ge=0, description="排队最多等多久，超过就放弃这一次")
+    tag: str | None = Field(None, max_length=64,
+                            description="界面用来认出自己建的计划，例如日常页「持续收菜」的 daily.continuous；旧计划没有")
 
 
 class ScheduleState(BaseModel):
