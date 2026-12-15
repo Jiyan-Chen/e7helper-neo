@@ -290,6 +290,27 @@ def test_stop_route_also_clears_schedule_queue(engine):
         assert [r["module"] for r in engine.task_history()] == ["slow"]
 
 
+
+def test_shutdown_stops_task_before_server_exits(engine):
+    """关闭时先急停任务、清空排队，再让服务退出（CR-08 G2）：uvicorn 退出前要等在途请求，不能让任务在这段时间里接着点。"""
+    sched = Scheduler(engine)
+    with _client(engine, scheduler=sched) as c:
+        wait_for(lambda: engine.runtime is not None)
+        assert c.post("/api/tasks", json={"module": "slow"}).status_code == 202  # 默认跑 30 秒
+        sid = c.post("/api/schedules", json={"module": "quick", "trigger": {"type": "interval", "minutes": 30}}).json()["id"]
+        sched.tick()
+        assert sched.schedules[sid].state.queued_since is not None
+        seen = []
+
+        def request_shutdown():  # 被调用的那一刻，任务应当已经收到急停
+            rec = engine.wait_task(5)
+            seen.append((rec and rec["status"], sched.schedules[sid].state.queued_since))
+
+        c.app.state.request_shutdown = request_shutdown
+        assert c.post("/api/shutdown").status_code == 202
+        assert seen == [("stopped", None)]
+        assert "急停" in sched.schedules[sid].state.last_skip
+
 def test_disconnect_refused_while_task_running(client):
     assert client.post("/api/tasks", json={"module": "slow"}).status_code == 202
     r = client.post("/api/device/disconnect")

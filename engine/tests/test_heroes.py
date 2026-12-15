@@ -774,6 +774,26 @@ def test_get_builds_cache(tmp_path):
         get_builds(HEROES[1], tmp_path, {}, fetch=lambda n: b'{"rows": 1}')
 
 
+
+def test_get_builds_cache_uses_current_artifact_names(tmp_path):
+    """缓存里的神器名按调用时的神器表重填（CR-08 G3）：图鉴更新补上新神器名后，不用等缓存过期。"""
+    hero = HEROES[0]
+    get_builds(hero, tmp_path, {"efm05": {"name": "旧名"}}, fetch=lambda n: json.dumps({"data": ROWS}).encode(), now=1000)
+    names = {"efm19": {"name": "噩梦童话"}}  # efm05 不在新表里：保留缓存里的旧名
+
+    def art_names(out):
+        return ({a["code"]: a["name"] for a in out["artifacts"]},
+                [{a["code"]: a["name"] for a in c["artifacts"]} for c in out["combos"]])
+
+    def broken(name):
+        raise BuildsError("断网")
+
+    want = ({"efm19": "噩梦童话", "efm05": "旧名"}, [{"efm19": "噩梦童话"}, {"efm05": "旧名"}])
+    fresh = get_builds(hero, tmp_path, names, fetch=broken, now=1000 + 3600)  # 一天内：直接用缓存
+    assert art_names(fresh) == want
+    stale = get_builds(hero, tmp_path, names, fetch=broken, now=10 ** 6)  # 过期又下载失败：旧缓存
+    assert stale["stale"] is True and art_names(stale) == want
+
 @pytest.fixture
 def wiki_client(tmp_path):
     update_heroes(_bundled(tmp_path), None, fetch=_wiki_fetch(_herodata_with_slugs()))
