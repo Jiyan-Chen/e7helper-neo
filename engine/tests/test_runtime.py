@@ -11,13 +11,17 @@ from game_sim import DANGER, LOADING, GameSim
 from e7helper.core.events import EventBus, Topic
 from e7helper.core.geometry import Rect
 from e7helper.core.runtime import (
+    AbortSignal,
+    Controller,
     Humanize,
     PopupError,
     Runtime,
     RuntimeBusy,
+    SharedDevice,
     StuckConfig,
     StuckDetector,
     TaskStatus,
+    TaskStopped,
     WaitTimeout,
 )
 from e7helper.core.scene import Dismiss, Popup, default_detector
@@ -299,6 +303,49 @@ def test_screenshot_publishes_frame_and_scene_events(tmp_path, detector):
         ctl.detect()
     assert frames == [(900, 1600, 3)] * 3
     assert scenes == ["lobby", "shop"]
+
+
+class _AbortOnAcquireLock:
+    """拿锁时触发急停：模拟任务等设备锁（帧泵正在截图）期间用户按了急停。可重入。"""
+
+    def __init__(self, signal):
+        self.signal = signal
+
+    def __enter__(self):
+        self.signal.abort()
+
+    def __exit__(self, *exc):
+        return False
+
+
+class _RecordingDevice(GameSim):
+    def __init__(self):
+        super().__init__()
+        self.inputs = []
+
+    def tap(self, x, y, duration=0.05):
+        self.inputs.append("tap")
+
+    def swipe(self, x1, y1, x2, y2, duration=0.3):
+        self.inputs.append("swipe")
+
+    def back(self):
+        self.inputs.append("back")
+
+
+@pytest.mark.parametrize("action", [
+    lambda ctl: ctl.tap(800, 450),
+    lambda ctl: ctl.swipe(100, 100, 500, 500),
+    lambda ctl: ctl.back(),
+], ids=["tap", "swipe", "back"])
+def test_stop_while_waiting_for_device_lock_sends_no_input(action):
+    signal = AbortSignal()
+    inner = _RecordingDevice()
+    ctl = Controller(SharedDevice(inner, lock=_AbortOnAcquireLock(signal)), None, None,
+                     signal=signal, humanize=Humanize.off())
+    with pytest.raises(TaskStopped):
+        action(ctl)
+    assert inner.inputs == []
 
 
 # ---------------------------------------------------------------- 卡死检测
