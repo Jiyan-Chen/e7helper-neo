@@ -10,7 +10,7 @@
   越买越贵的商品是带「价格信息」的框，其他是只能买 1 个的框。「取消」/ 返回键关掉。
 - 点「购买」：扣货币、剩余减少 → 免费商品弹获得奖励框（先 1 帧光效）→「点击关闭」回到列表；其他商品直接回到列表
   （实测行动力这类只在顶部飘一条提示）。reward="all" 时都弹框。
-  buy="eat" 时点购买没反应；skystone_leak=True 时买东西还扣 1 天空石；overcharge=N 时多扣 N。
+  buy="eat" 时点购买没反应（"eat_once"：只有第一次没反应）；skystone=None 时顶栏天空石读不出；skystone_leak=True 时买东西还扣 1 天空石；overcharge=N 时多扣 N。
 - 危险（DANGER）：买不在白名单里的卡片（用生命之叶 / 天空石买的、没圈的商品），买的数量超过剩余。
 """
 
@@ -276,6 +276,9 @@ class ShopSim(DailySim):
             self.dialog = (layout, c, self._qty_max())
         elif _hit(btn["buy"], bx, by):
             if self.buy_mode == "eat":
+                return
+            if self.buy_mode == "eat_once":
+                self.buy_mode = "ok"
                 return
             self._purchase(c, sel)
 

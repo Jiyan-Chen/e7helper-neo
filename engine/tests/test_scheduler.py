@@ -462,8 +462,21 @@ def test_daily_next_due(tmp_path, daily_clock):
     assert DailyModule.next_due(cfg, d, last) == now + timedelta(hours=2)
     # 关了精灵之森 → 不看 forest_next
     assert DailyModule.next_due(DailyConfig(forest=False), d, last) == datetime(2026, 10, 18, 19, 0, tzinfo=UTC)
-    # forest_next 早于上次成功（上次没更新它）→ 不作数
-    assert DailyModule.next_due(cfg, d, now + timedelta(hours=3)) == datetime(2026, 10, 18, 19, 0, tzinfo=UTC)
+    # forest_next 早于上次成功（任务里读到的倒计时在任务结束前就到了）→ 照样作数，尽快再跑（CR-03 G3）
+    assert DailyModule.next_due(cfg, d, now + timedelta(hours=3)) == now + timedelta(hours=2)
+
+
+def test_daily_next_due_forest_due_during_run(tmp_path, daily_clock):
+    """CR-03 G3：任务里读到精灵之森 2 分钟后可领，任务又跑了 5 分钟才成功结束 → 尽快再跑，不等到每日重置。"""
+    d = tmp_path / "daily"
+    d.mkdir()
+    t_forest = daily_clock["t"]
+    Ledger.open(d, clock=lambda: t_forest).set_forest_next(120)
+    last_success = t_forest + timedelta(minutes=5)
+    daily_clock["t"] = last_success + timedelta(seconds=10)
+    due = DailyModule.next_due(DailyConfig(), d, last_success)
+    assert due == t_forest + timedelta(minutes=2)
+    assert due < next_reset(daily_clock["t"])
 
 
 def test_daily_timers(tmp_path, daily_clock):

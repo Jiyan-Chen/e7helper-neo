@@ -10,7 +10,7 @@
 - 誓约召唤只点显示「免费」的按钮（模板带亮度校验）；召唤结果页只点「返回」，绝不点「再召唤一次」。
   点了之后顶栏货币变了、或剩余免费次数没有按预期减少，立即停止，任务记为失败。
 - 邮件只领剩余时间小于 mail_max_hours（默认 24 小时）的，逐封点「领取」，绝不点「全部领取」；
-  列表必须是按剩余时间排序（左下角显示「剩余时间」），否则不领。有些邮件点领取后会弹出详情框，
+  列表必须是按剩余时间从短到长排序，不是就用左下的排序菜单切过去（切不过来就跳过邮件，不算失败）。有些邮件点领取后会弹出详情框，
   框里的剩余时间和那一行一致才点「收信」。
 - dry_run（默认开启）只导航和识别，不点领取、照料、召唤、开始战斗、购买。
 - 按天记账（ledger.json）只用来省导航：誓约召唤当天用完就不再进去；精灵之森按倒计时决定下次什么时候进去。
@@ -62,6 +62,9 @@ SKIP_INTERVAL = 1.5  # 「跳过」/「下一页」两次点击的最小间隔
 UNKNOWN_LIMIT = 10.0  # 召唤过程中认不出的画面持续静止这么久就停止
 MOVING_DIFF = 3.0
 RESULTS_RETRY = 2.0  # 召唤结果的「返回」入场动画期间点了可能被吞
+MAIL_SORT_TRIES = 4  # 切到剩余时间升序最多点几轮菜单（接收时间 → 剩余时间降序 → 升序要两轮）
+MAIL_SORT_ARROW_TRIES = 2  # 剩余时间降序时，菜单里的升降序开关最多点几次（点完重读菜单，还是降序就再点）
+COVENANT_RECHECK = 1.0  # 誓约页没认出「免费」按钮时，等这么久再认一次才记成今天用完
 
 
 class DailyModule(TaskModule):
@@ -118,8 +121,9 @@ class DailyModule(TaskModule):
         if last_success is None or ledger_mod.game_day(last_success) != ledger_mod.game_day(now):
             return now
         due = [ledger_mod.next_reset(now)]
-        # forest_next 早于上次成功运行，说明上次没更新它（例如这一项失败了），不作数
-        if config.forest and lg.forest_next is not None and lg.forest_next > last_success:
+        # 已经到期的也作数（例如任务里读到 2 分钟后可领、任务又跑了 5 分钟才结束）：返回过去的时间 = 尽快再跑，
+        # 调度器按 min_interval 和失败退避控制间隔
+        if config.forest and lg.forest_next is not None:
             due.append(lg.forest_next)
         return min(due)
 
@@ -220,8 +224,7 @@ class DailyModule(TaskModule):
         cfg: DailyConfig = self.config
         ctl = self.ctl
         ctl.tap_until("top/mail", MAIL)
-        if not ctl.exists("mail/sort_remain"):
-            raise ItemFailed("邮件列表不是按剩余时间排序（左下角不是「剩余时间」），不领")
+        self._mail_sort()
         count = self._mail_count()
         claimed = 0
         logged = False
@@ -259,6 +262,73 @@ class DailyModule(TaskModule):
                 ctl.wait_scene(MAIL, timeout=10)
                 continue
             raise DailyAnomaly(f"领取一封邮件后邮件数 {count} → {after}")
+
+    def _mail_sort(self) -> None:
+        """邮件列表要按剩余时间从短到长排（快过期的在最上面）。不是就用左下的排序菜单切过去（无害操作）；
+        切不过来就跳过邮件这一项（StopItem，不算失败，免得每次都失败、调度器停用整条计划）。
+
+        真机实测（2026-12-14）：左下只显示排序方式，看不出升序还是降序；菜单里点没选中的那一行 = 选它、沿用原来的
+        升降序（从「接收时间」切过来是降序）；选中那一行右边的升降序箭头是开关，点一下就翻转；再点排序栏收起菜单。
+        所以先看当前屏：左下是「剩余时间」、各行剩余时间只变长不变短且至少变长一次，就算排好了；
+        看不出来（例如都是「无限制」）就打开菜单看「剩余时间」那一行是不是升序。
+        """
+        ctl = self.ctl
+        arrow_taps = 0
+        for _ in range(MAIL_SORT_TRIES):
+            if self._mail_sort_menu(ctl.screenshot()) is None:  # 上一次点击被吞时菜单还开着，直接重读
+                if self._mail_sorted():
+                    return
+                ctl.tap_rect(page.MAIL_SORT_BAR, delay=False)
+            menu = self._stable(self._mail_sort_menu)
+            if menu is None:
+                break  # 菜单没打开
+            if menu == "asc":
+                # 已经是剩余时间升序（列表只是看不出顺序）：点排序栏收起菜单（点箭头会翻成降序）
+                ctl.tap_rect(page.MAIL_SORT_BAR, delay=False)
+                if self._wait_mail_menu_closed():
+                    return
+                continue
+            if menu == "desc":
+                if arrow_taps >= MAIL_SORT_ARROW_TRIES:
+                    break
+                arrow_taps += 1
+            self.log.info("邮件列表不是按剩余时间升序（菜单：%s），切换排序", menu)
+            ctl.tap_rect(page.MAIL_SORT_REMAIN if menu == "other" else page.MAIL_SORT_ARROW, delay=False)
+            self._wait_mail_menu_closed()  # 没收起来（点击被吞）下一轮重读菜单
+        # 最后一轮的切换也要看结果：当前屏看不出顺序（例如只有一封）就再打开菜单读一次，不再切换
+        if self._mail_sort_menu(ctl.screenshot()) is None:
+            if self._mail_sorted():
+                return
+            ctl.tap_rect(page.MAIL_SORT_BAR, delay=False)
+        menu = self._stable(self._mail_sort_menu)
+        if menu is not None:
+            ctl.tap_rect(page.MAIL_SORT_BAR, delay=False)  # 收起菜单（收不起来回大厅时会按返回）
+            if menu == "asc" and self._wait_mail_menu_closed():
+                return
+        self.log.warning("邮件列表切不到按剩余时间升序，跳过邮件")
+        raise StopItem("邮件列表不是按剩余时间升序，切换排序没成功，不领")
+
+    def _mail_sorted(self) -> bool:
+        ctl = self.ctl
+        ctl.wait_scene(MAIL, timeout=10)
+        frame = ctl.screenshot()
+        if not ctl.exists("mail/sort_remain", frame):
+            return False
+        hours = [r.hours for r in page.scan_mail(self.vision, frame) if r.hours is not None]
+        pairs = list(zip(hours, hours[1:]))
+        return all(a <= b for a, b in pairs) and any(a < b for a, b in pairs)
+
+    def _mail_sort_menu(self, frame: np.ndarray) -> str | None:
+        """排序菜单的状态：other = 选中的是接收时间；asc / desc = 选中剩余时间、升序 / 降序；None = 菜单没打开。"""
+        ctl = self.ctl
+        if ctl.exists("mail/menu_remain_off", frame):
+            return "other"
+        if ctl.exists("mail/menu_received_off", frame):
+            return "asc" if ctl.exists("mail/menu_asc", frame) else "desc"
+        return None
+
+    def _wait_mail_menu_closed(self) -> bool:
+        return self._wait_for(lambda f: True if self._mail_sort_menu(f) is None else None, POPUP_WAIT) is not None
 
     def _mail_count(self) -> int:
         """邮件数（连续两帧一致才采用）。"""
@@ -411,6 +481,12 @@ class DailyModule(TaskModule):
             if not done:
                 self.log.info("誓约召唤：1次 %s，10次 %s，剩余免费 %s", _free(cov.free_1), _free(cov.free_10),
                               _frac(cov.left))
+            if cov.free is None:
+                # 免费次数用完后按钮上没有「免费」、气泡也不显示；一帧没认出不能就记成用完，等一下再认一次
+                ctl.sleep(COVENANT_RECHECK)
+                ctl.wait_scene(COVENANT, timeout=15)
+                frame = ctl.screenshot()
+                cov = page.read_covenant(self.vision, frame)
             if cov.free is None:
                 if not cfg.dry_run:
                     self.ledger.mark_done("covenant", summons=done)

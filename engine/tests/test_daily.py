@@ -11,6 +11,7 @@ import pytest
 from daily_sim import DANGER, DailySim
 from game_sim import load_fixture
 
+import e7helper.modules.daily as daily
 from e7helper.core.runtime import Humanize, Runtime, TaskStatus
 from e7helper.core.scene import default_detector
 from e7helper.core.vision import Vision
@@ -388,24 +389,107 @@ def test_mail_tap_eaten(tmp_path):
     assert sim.mail_claims == 0 and _history(tmp_path)[-1]["mails"] == []
 
 
-def test_mail_unsorted_does_not_claim(tmp_path, monkeypatch):
-    sim = DailySim()
-    orig = DailyModule.ctl
+@pytest.mark.parametrize("size", [(1600, 900), (1280, 720)])
+@pytest.mark.parametrize(("fixture", "state"), [
+    ("daily_mail_sort_menu_remain_asc", "asc"),  # 2026-12-14 真机：剩余时间、升序
+    ("daily_mail_sort_menu_remain_desc", "desc"),  # 剩余时间、降序
+    ("daily_mail_sort_menu_received", "other"),  # 接收时间、降序
+    ("daily_mail_sort_received", None),  # 菜单没打开
+    ("daily_mail_sort_remain_desc", None),
+    ("daily_mail_top2", None),
+])
+def test_mail_sort_menu_templates(vision, fixture, state, size):
+    """排序菜单的三个模板（FX-03）：只在对应的菜单状态下认出来。"""
+    frame = _frame(fixture, size)
+    found = {t: vision.find(frame, t) is not None for t in ("mail/menu_remain_off", "mail/menu_received_off", "mail/menu_asc")}
+    expected = {
+        "asc": {"mail/menu_remain_off": False, "mail/menu_received_off": True, "mail/menu_asc": True},
+        "desc": {"mail/menu_remain_off": False, "mail/menu_received_off": True, "mail/menu_asc": False},
+        "other": {"mail/menu_remain_off": True, "mail/menu_received_off": False, "mail/menu_asc": False},
+        None: {"mail/menu_remain_off": False, "mail/menu_received_off": False, "mail/menu_asc": False},
+    }[state]
+    assert found == expected
 
-    class NoSort:
-        def __init__(self, ctl):
-            self._ctl = ctl
 
-        def __getattr__(self, name):
-            return getattr(self._ctl, name)
+def test_mail_sort_received_switches_to_remaining(tmp_path):
+    """CR-03 C1：列表按接收时间排：打开菜单选剩余时间（沿用降序）→ 再点升降序开关 → 照常领邮件。"""
+    sim = DailySim(mail_sort="received")
+    result = _run(sim, tmp_path, dry_run=False, forest=False, covenant=False, mail_max_hours=168, mail_max_claims=1)
+    assert result.status is TaskStatus.SUCCEEDED, result.error
+    _assert_safe(sim)
+    assert sim.mail_sort == "asc" and sim.sort_menus == 2 and sim.sort_arrow_taps == 1
+    assert sim.mail_claims == 1 and [m["count_after"] for m in _history(tmp_path)[-1]["mails"]] == [10]
 
-        def exists(self, ref, *a, **kw):
-            return False if ref == "mail/sort_remain" else self._ctl.exists(ref, *a, **kw)
 
-    monkeypatch.setattr(DailyModule, "ctl", property(lambda self: NoSort(orig.fget(self))))
+def test_mail_sort_descending_switches_to_ascending(tmp_path):
+    """剩余时间降序（左下照样显示「剩余时间」）：菜单里点一下升降序开关。"""
+    sim = DailySim(mail_sort="desc")
+    result = _run(sim, tmp_path, dry_run=False, forest=False, covenant=False, mail_max_hours=168, mail_max_claims=1)
+    assert result.status is TaskStatus.SUCCEEDED, result.error
+    _assert_safe(sim)
+    assert sim.mail_sort == "asc" and sim.sort_menus == 1 and sim.mail_claims == 1
+
+
+def test_mail_sort_stuck_skips_without_failing(tmp_path):
+    """切不过来：跳过邮件这一项（记警告），不领、任务不算失败（旧代码每次失败，3 次后调度器停用计划）。"""
+    sim = DailySim(mail_sort="received", sort_stuck=99)
     result = _run(sim, tmp_path, dry_run=False, forest=False, covenant=False, mail_max_hours=168)
-    assert result.status is TaskStatus.FAILED
-    assert sim.mail_claims == 0 and "排序" in _history(tmp_path)[-1]["items"]["mail"]
+    assert result.status is TaskStatus.SUCCEEDED, result.error
+    _assert_safe(sim)
+    run = _history(tmp_path)[-1]
+    assert sim.mail_claims == 0 and run["mails"] == [] and run["failures"] == 0
+    assert "排序" in run["items"]["mail"] and sim.sort_menus == daily.MAIL_SORT_TRIES + 1  # 最后再打开读一次
+    assert sim.screen == "daily_lobby_ready"
+
+
+def test_mail_sort_arrow_tapped_at_most_twice(tmp_path):
+    """点了升降序开关还是降序：最多点 MAIL_SORT_ARROW_TRIES 次，之后跳过邮件，不算失败。"""
+    sim = DailySim(mail_sort="desc", sort_stuck=99)
+    result = _run(sim, tmp_path, dry_run=False, forest=False, covenant=False, mail_max_hours=168)
+    assert result.status is TaskStatus.SUCCEEDED, result.error
+    _assert_safe(sim)
+    assert sim.sort_arrow_taps == daily.MAIL_SORT_ARROW_TRIES == 2 and sim.mail_claims == 0
+    assert "排序" in _history(tmp_path)[-1]["items"]["mail"] and sim.screen == "daily_lobby_ready"
+
+
+def test_mail_sort_arrow_eaten_retried(tmp_path):
+    """点开关被吞（菜单还开着、还是降序）：重读菜单再点一次。"""
+    sim = DailySim(mail_sort="desc", arrow_eat=1)
+    result = _run(sim, tmp_path, dry_run=False, forest=False, covenant=False, mail_max_hours=168, mail_max_claims=1)
+    assert result.status is TaskStatus.SUCCEEDED, result.error
+    _assert_safe(sim)
+    assert sim.mail_sort == "asc" and sim.sort_menus == 1 and sim.sort_arrow_taps == 2 and sim.mail_claims == 1
+
+
+def test_mail_sort_last_round_success_counts(tmp_path):
+    """最后一轮才切成升序：切完再看一次，照常领（不跳过）。"""
+    sim = DailySim(mail_sort="received", sort_stuck=2)  # 接收时间 →（2 次没生效）→ 剩余时间降序 → 升序，正好用满 4 轮
+    result = _run(sim, tmp_path, dry_run=False, forest=False, covenant=False, mail_max_hours=168, mail_max_claims=1)
+    assert result.status is TaskStatus.SUCCEEDED, result.error
+    _assert_safe(sim)
+    assert sim.sort_menus == daily.MAIL_SORT_TRIES and sim.mail_sort == "asc" and sim.mail_claims == 1
+
+
+def test_mail_sort_last_round_success_unclear_list(tmp_path, monkeypatch):
+    """最后一轮才切成升序、当前屏又看不出顺序（只有一封）：再打开菜单读一次，是升序就收起、照常领。"""
+    orig = page.scan_mail
+    monkeypatch.setattr(daily.page, "scan_mail", lambda vision, frame: orig(vision, frame)[:1])
+    sim = DailySim(mail_sort="received", sort_stuck=2)
+    result = _run(sim, tmp_path, dry_run=False, forest=False, covenant=False, mail_max_hours=168, mail_max_claims=1)
+    assert result.status is TaskStatus.SUCCEEDED, result.error
+    _assert_safe(sim)
+    assert sim.sort_menus == daily.MAIL_SORT_TRIES + 1 and sim.mail_sort == "asc" and sim.mail_claims == 1
+
+
+def test_mail_sort_unclear_checks_menu(tmp_path, monkeypatch):
+    """当前屏看不出顺序（这里让列表一行都读不出）：打开菜单，已经是剩余时间升序就点排序栏收起，不点开关（会翻成降序）。"""
+    monkeypatch.setattr(daily.page, "scan_mail", lambda vision, frame: [])
+    sim = DailySim()
+    result = _run(sim, tmp_path, dry_run=False, forest=False, covenant=False)
+    assert result.status is TaskStatus.SUCCEEDED, result.error
+    _assert_safe(sim)
+    assert sim.sort_menus == 1 and sim.sort_arrow_taps == 0 and sim.mail_sort == "asc" and sim.mail_claims == 0
+    assert "没有剩余不到" in _history(tmp_path)[-1]["items"]["mail"]
 
 
 def test_forest_waiting_records_next_and_skips(tmp_path):
@@ -494,6 +578,29 @@ def test_covenant_uses_all_free(tmp_path):
     assert _ledger(tmp_path)["done"]["covenant"]["summons"] == 21
     assert _totals(tmp_path)["summons"] == 21
     assert sim.screen == "daily_lobby_ready"
+
+
+def test_covenant_free_missed_once_rechecks(tmp_path, monkeypatch):
+    """CR-03 G5：第一次没认出「免费」按钮（一帧识别失败）：再认一次，照常召唤，不提前记成今天用完。"""
+    import dataclasses
+
+    import e7helper.modules.daily as daily
+
+    orig = page.read_covenant
+    calls = [0]
+
+    def read_covenant(vision, frame):
+        calls[0] += 1
+        cov = orig(vision, frame)
+        return dataclasses.replace(cov, free_1=None, free_10=None) if calls[0] == 1 else cov
+
+    monkeypatch.setattr(daily.page, "read_covenant", read_covenant)
+    sim = DailySim()
+    result = _run(sim, tmp_path, dry_run=False, mail=False, forest=False, covenant_max=10)
+    assert result.status is TaskStatus.SUCCEEDED, result.error
+    _assert_safe(sim)
+    assert sim.summon_times == [10]
+    assert not (_data(tmp_path) / "ledger.json").exists() or "covenant" not in _ledger(tmp_path)["done"]
 
 
 def test_covenant_used_marks_done_and_skips(tmp_path):

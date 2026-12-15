@@ -460,6 +460,35 @@ def test_live_eaten_buy_is_not_counted(tmp_path, monkeypatch, fast):
     assert result.status in (TaskStatus.SUCCEEDED, TaskStatus.FAILED)
 
 
+def test_live_eaten_once_is_retried(tmp_path, monkeypatch, fast):
+    """CR-03 G4：第一次点购买被吞（购买框还在 → 点取消），第二次能买：留在待买列表里再试一次，买到。"""
+    sim = ShopSim(buy="eat_once")
+    result = _run(sim, tmp_path, monkeypatch, dry_run=False, shop_items=["free"])
+    assert result.status is TaskStatus.SUCCEEDED, result.error
+    assert DANGER not in sim.history
+    assert _bought(sim) == [("general", "普琳每日免费商品", 1)] and sim.dialogs_opened == 2
+    run = _history(tmp_path)[-1]
+    assert len(run["shop_buys"]) == 1 and run["failures"] == 1
+    assert "shop:free" in _ledger(tmp_path)["done"]
+
+
+def test_live_eaten_retries_at_most_max_attempts(tmp_path, monkeypatch, fast):
+    """一直被吞：同一件商品最多点 MAX_ATTEMPTS 次购买，之后跳过（不死循环）。"""
+    sim = ShopSim(buy="eat")
+    result = _run(sim, tmp_path, monkeypatch, dry_run=False, shop_items=["free"])
+    assert result.status is TaskStatus.SUCCEEDED, result.error
+    assert sim.purchases == [] and sim.dialogs_opened == shop.MAX_ATTEMPTS
+    assert _history(tmp_path)[-1]["failures"] == shop.MAX_ATTEMPTS
+
+
+def test_live_skystone_unreadable_does_not_buy(tmp_path, monkeypatch, fast):
+    """CR-03 G7：顶栏天空石读不出：不打开购买框、不买，任务照常结束（旧代码买完才判异常、停掉整个任务）。"""
+    sim = ShopSim(skystone=None)
+    result = _run(sim, tmp_path, monkeypatch, dry_run=False, shop_items=["free", "molagora"])
+    assert result.status is TaskStatus.SUCCEEDED, result.error
+    assert sim.purchases == [] and sim.dialogs_opened == 0
+
+
 def test_live_wrong_unit_price_never_buys(tmp_path, monkeypatch, fast):
     pages = default_pages()
     next(c for c in pages["legacy"] if c.name == "魔罗戈拉").price = 20  # 涨价了：和 CATALOG 的 15 不符
