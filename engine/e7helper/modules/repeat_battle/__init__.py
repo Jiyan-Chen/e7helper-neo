@@ -12,7 +12,8 @@
 安全规则：
 - 手动一场 = 看到 CLEAR + 战后读数「持有行动力」的减少量不超过一场的消耗（讨伐会掉落行动力，减少量可能更小）。
   多扣立即停止，任务记为失败。不按点击次数计。
-- 托管重开：设置框里「将使用」的行动力和叶子必须等于按配置算出的值（叶子不超过 auto_leaves），开始后顶栏
+- 托管重开：设置框里「将使用」的行动力和叶子必须等于按配置算出的值。auto_max_units / auto_leaves 是整次运行的
+  合计，重开时只用剩下的份数和叶子，份数用完就只结算不重开（FX-06）。开始后顶栏
   行动力的减少量必须等于将使用的行动力，天空石不能变。确认框「是否开始托管战斗？」自动关闭时点取消。
 - 进行中的托管框只点底部空白处关闭，绝不点「中断」。
 - 补行动力：默认关闭。开启后先用叶子，再用天空石，各自不超过次数上限；点「购买」前核对选中的是要用的选项、
@@ -135,6 +136,9 @@ class RepeatBattleModule(TaskModule):
         self._consecutive_failures = 0
         self._energy: int | None = None  # 当前关卡消耗的东西的持有数（行动力，异界是光谱核心）
         self._stage = ""
+        # 这次运行里托管已开的份数和用掉的叶子（auto_max_units / auto_leaves 是整次运行合计，重开时只用剩下的）
+        self._auto_units = 0
+        self._auto_leaves = 0
         self._ow = not cfg.start_here and cfg.tier is Tier.OTHERWORLD  # 异界：消耗光谱核心
         mode = "dry-run（不点结算、开始和购买）" if cfg.dry_run else "实跑"
         target = "当前准备界面" if cfg.start_here else f"讨伐{cfg.hunt.value} {cfg.tier.value}"
@@ -341,6 +345,14 @@ class RepeatBattleModule(TaskModule):
         """打开托管设置框，按配置设份数并核对，然后开始（dry-run 只核对）。"""
         cfg: RepeatBattleConfig = self.config
         ctl = self.ctl
+        units_left = cfg.auto_max_units - self._auto_units if cfg.auto_max_units else 100  # 份数框最多 100
+        leaves_left = cfg.auto_leaves - self._auto_leaves
+        if units_left <= 0:
+            msg = f"托管已开满 {cfg.auto_max_units} 份，不再重开"
+            self.log.info(msg)
+            if cfg.dry_run:
+                self.run_stats.would.append(msg)
+            return
         ctl.wait_scene(PREP, timeout=20)
         prep = self._battle_mode()
         if prep is None:
@@ -371,19 +383,19 @@ class RepeatBattleModule(TaskModule):
             self._close_dialog()
             raise StopRepeat(f"不开托管：设置框 1 次消耗叶子 {setup.run_leaves}，预期 {run_leaves:g}（{setup}）")
         count, use_energy, use_leaves = page.plan_auto(setup.energy, setup.run_energy,
-                                                       min(cfg.auto_leaves, setup.leaves), cfg.auto_prefer_energy,
-                                                       cfg.auto_max_units, runs_per_unit=runs_per_unit,
+                                                       min(leaves_left, setup.leaves), cfg.auto_prefer_energy,
+                                                       units_left, runs_per_unit=runs_per_unit,
                                                        leaves_per_unit=leaves_per_unit)
         if count == 0:
             self._close_dialog()
             msg = (f"{self._cur} {setup.energy} 不够 1 份（{setup.run_energy * runs_per_unit}），"
-                   f"叶子也不够或不允许用（auto_leaves={cfg.auto_leaves}），不开托管")
+                   f"叶子也不够或不允许用（还能用 {leaves_left} 片，上限 {cfg.auto_leaves}），不开托管")
             self.log.info(msg)
             if cfg.dry_run:
                 self.run_stats.would.append(msg)
             return
         setup = self._configure_setup(setup, count)
-        problem = self._check_setup(setup, count, use_energy, use_leaves)
+        problem = self._check_setup(setup, count, use_energy, use_leaves, leaves_left)
         if problem:
             self._close_dialog()
             raise StopRepeat(f"不开托管：{problem}（{setup}）")
@@ -424,6 +436,8 @@ class RepeatBattleModule(TaskModule):
             auto.energy = spent
         r.autos.append(auto)
         r.leaves_spent += use_leaves
+        self._auto_units += count // leaves_per_unit
+        self._auto_leaves += use_leaves
         self.log.info("✔ 托管已开始：%s；%s %d → %d", msg, self._cur, energy_before, energy_after)
         self._ok()
 
@@ -471,14 +485,15 @@ class RepeatBattleModule(TaskModule):
             raise RepeatAnomaly(f"托管设置框不见了（{self.ctl.last_state}）")
         return prev
 
-    def _check_setup(self, s: AutoSetup, count: int, use_energy: int, use_leaves: int) -> str | None:
+    def _check_setup(self, s: AutoSetup, count: int, use_energy: int, use_leaves: int,
+                     leaves_left: int) -> str | None:
         cfg: RepeatBattleConfig = self.config
         if s.count != count:
             return f"份数没调到 {count}"
         if s.use_energy != use_energy or s.use_leaves != use_leaves:
             return f"将使用的行动力 / 叶子不符（预期 {use_energy} / {use_leaves}）"
-        if s.use_leaves is None or s.use_leaves > cfg.auto_leaves:
-            return f"将使用叶子 {s.use_leaves}，超过上限 {cfg.auto_leaves}"
+        if s.use_leaves is None or s.use_leaves > leaves_left:
+            return f"将使用叶子 {s.use_leaves}，超过剩下的额度 {leaves_left}（上限 {cfg.auto_leaves}）"
         if s.checked != (cfg.auto_prefer_energy and s.check_enabled):
             return "「优先使用持有的行动力」勾选状态不对"
         return None
@@ -568,7 +583,7 @@ class RepeatBattleModule(TaskModule):
         """点开始后等到 CLEAR / 结算，返回 True；一直停在准备界面（点击被吞）返回 False。
 
         战斗中检查自动战斗；不按返回键（会打开暂停菜单）。只有网络异常立即重试；
-        还没进战斗就出现认不出的弹窗（例如背包已满）持续 UNKNOWN_POPUP 秒就停止。
+        还没进战斗就出现认不出的弹窗（例如背包已满）持续 UNKNOWN_POPUP 秒就停止；回到大厅（断线重进）立即停止。
         """
         cfg: RepeatBattleConfig = self.config
         ctl = self.ctl
@@ -589,6 +604,9 @@ class RepeatBattleModule(TaskModule):
             prev_thumb = thumb
             if state.is_(CLEAR, OW_REWARD, RESULT, AFTER):
                 return True
+            if state.is_("lobby"):
+                # 断线后游戏重新加载回到大厅：不会再回到这场战斗，不要干等到超时
+                raise RepeatAnomaly("战斗中回到了大厅（可能断线了），这一场的结果未知")
             if state.popup == POPUP_NETWORK:
                 ctl.dismiss_popups(state=state)
                 continue

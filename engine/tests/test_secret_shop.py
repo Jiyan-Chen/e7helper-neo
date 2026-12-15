@@ -2,9 +2,12 @@
 
 import json
 
+import dataclasses
+
 import cv2
 import pytest
 from game_sim import DANGER, load_fixture
+from pydantic import ValidationError
 from shop_sim import BUY_PRICE, ShopSim
 
 from e7helper.core.runtime import Humanize, Runtime, TaskStatus
@@ -226,7 +229,10 @@ def test_config_schema_and_defaults():
     # 三种商品按固定顺序，和选的顺序无关
     picked = SecretShopConfig(items=["friendship", "covenant"]).buy_targets()
     assert [t.name for t in picked] == ["誓约书签", "友情点数"]
-    assert SecretShopConfig(items=[]).buy_targets() == []
+    # 一种都没选不能启动（CR06-6）：配置校验报错，API 返回 422，GUI 不启动
+    for bad in ({"items": []}, {"targets": []}):
+        with pytest.raises(ValidationError, match="至少选一种要买的商品"):
+            SecretShopConfig(**bad)
     assert SecretShopConfig(targets=[{"name": "灿烂精髓长袍"}]).buy_targets()[0].name == "灿烂精髓长袍"
     schema = SecretShopModule.config_schema()
     props = schema["properties"]
@@ -274,6 +280,9 @@ def _fast_waits(monkeypatch):
     monkeypatch.setattr(controller, "POPUP_SETTLE", 0.1)
     monkeypatch.setattr(shop, "VERIFY_TIMEOUT", 1.0)
     monkeypatch.setattr(shop, "POPUP_GRACE", 0.3)
+
+
+NOTHING = [{"name": "不存在的商品"}]  # 每页都「没出」
 
 
 def _run(sim, tmp_path, monkeypatch=None, *, patch_resources=True, timeout=120, **cfg):
@@ -357,7 +366,7 @@ def test_live_buys_and_refreshes_counted_by_resources(tmp_path, monkeypatch):
 
 def test_live_budget_stops_before_overspending(tmp_path, monkeypatch):
     sim = ShopSim("shop", first_list="A", confirm="ok")
-    result = _run(sim, tmp_path, monkeypatch, dry_run=False, max_refreshes=10, skystone_budget=7, targets=[])
+    result = _run(sim, tmp_path, monkeypatch, dry_run=False, max_refreshes=10, skystone_budget=7, targets=NOTHING)
     assert result.ok
     run = _history(tmp_path)[-1]
     assert run["refreshes"] == 2 and run["skystone_spent"] == 6
@@ -366,7 +375,7 @@ def test_live_budget_stops_before_overspending(tmp_path, monkeypatch):
 
 def test_live_skystone_keep(tmp_path, monkeypatch):
     sim = ShopSim("shop", first_list="A", confirm="ok", skystone=10)
-    result = _run(sim, tmp_path, monkeypatch, dry_run=False, skystone_keep=5, targets=[])
+    result = _run(sim, tmp_path, monkeypatch, dry_run=False, skystone_keep=5, targets=NOTHING)
     assert result.ok
     assert _history(tmp_path)[-1]["refreshes"] == 1  # 10 → 7，再刷会变成 4 < 5
     assert sim.skystone == 7
@@ -385,7 +394,7 @@ def test_live_gold_floor_skips_purchase(tmp_path, monkeypatch):
 def test_live_swallowed_confirms_are_not_counted(tmp_path, monkeypatch):
     """点了确认但没扣费（点击被吞/请求失败）：不计数，连续失败 3 次后停止。"""
     sim = ShopSim("shop", first_list="A", confirm="eat")
-    result = _run(sim, tmp_path, monkeypatch, dry_run=False, targets=[])
+    result = _run(sim, tmp_path, monkeypatch, dry_run=False, targets=NOTHING)
     assert result.ok
     run = _history(tmp_path)[-1]
     assert run["refreshes"] == 0 and run["skystone_spent"] == 0
@@ -408,7 +417,7 @@ def test_live_network_retry_counts_once(tmp_path, monkeypatch):
 def test_live_double_charge_is_anomaly(tmp_path, monkeypatch):
     """扣费是预期的两倍（例如重试导致重复请求）：立即停止，任务失败，统计里记实际花费。"""
     sim = ShopSim("shop", first_list="A", confirm="double")
-    result = _run(sim, tmp_path, monkeypatch, dry_run=False, targets=[])
+    result = _run(sim, tmp_path, monkeypatch, dry_run=False, targets=NOTHING)
     assert result.status is TaskStatus.FAILED
     assert "预期 3" in result.error
     run = _history(tmp_path)[-1]
@@ -419,15 +428,103 @@ def test_live_double_charge_is_anomaly(tmp_path, monkeypatch):
 
 def test_live_refresh_cost_mismatch_stops(tmp_path, monkeypatch):
     sim = ShopSim("shop", first_list="A", confirm="ok")
-    result = _run(sim, tmp_path, monkeypatch, dry_run=False, refresh_cost=5, targets=[])
+    result = _run(sim, tmp_path, monkeypatch, dry_run=False, refresh_cost=5, targets=NOTHING)
     assert result.ok
     assert sim.confirms == 0
     assert "刷新消耗读数 3" in _history(tmp_path)[-1]["stop_reason"]
 
 
+def test_failed_refresh_does_not_count_as_another_miss(tmp_path, monkeypatch):
+    """CR06-2：刷新的确认被吞（没扣费）时列表还是这一页：不重扫、不算又一页没出，再刷一次就好。"""
+    sim = ShopSim(confirm="ok")
+    orig = sim._confirm
+
+    def confirm(action):
+        if sim.confirms == 0:  # 只有第一次被吞
+            sim.confirm = "eat"
+            orig(action)
+            sim.confirm = "ok"
+        else:
+            orig(action)
+
+    sim._confirm = confirm
+    result = _run(sim, tmp_path, monkeypatch, dry_run=False, max_refreshes=10, stop_after_misses=2, targets=NOTHING)
+    assert result.ok, result.error
+    run = _history(tmp_path)[-1]
+    # 第 0 页没出 → 刷新被吞 → 再刷成功 → 第 1 页没出 → 停
+    assert run["pages"] == 2 and run["refreshes"] == 1 and run["max_misses"] == 2 and run["failures"] == 1
+    assert sim.confirms == 2 and "连续 2 页没出" in run["stop_reason"]
+
+
+def test_late_refresh_charge_is_counted_once(tmp_path, monkeypatch):
+    """CR06-3：点刷新确认后扣费晚到（核对时还没扣）：再刷之前重读顶栏，看到已经扣了就算这次刷新成功，
+    不会再点一次刷新（旧代码会多刷一次，读数差变成两倍而失败）。按截图次数推迟扣费，不靠计时。"""
+    import e7helper.modules.secret_shop as shop
+
+    monkeypatch.setattr(shop, "VERIFY_TIMEOUT", 0.0)  # 核对只看 1 帧，再读 2 帧稳定读数
+    sim = ShopSim("shop", first_list="A", confirm="ok")
+    orig_complete, orig_shot = sim._complete, sim.screenshot
+    late = {}
+
+    def complete(action):
+        before = sim.skystone
+        orig_complete(action)
+        if action == "refresh" and sim.confirms == 1:  # 第一次刷新：列表换了，扣费推迟到之后的第 4 次截图
+            late.update(shots=4, cost=before - sim.skystone)
+            sim.skystone = before
+
+    def screenshot():
+        if late.get("shots"):
+            late["shots"] -= 1
+            if late["shots"] == 0:
+                sim.skystone -= late["cost"]
+        return orig_shot()
+
+    sim._complete, sim.screenshot = complete, screenshot
+    result = _run(sim, tmp_path, monkeypatch, dry_run=False, max_refreshes=2, targets=NOTHING)
+    assert result.ok, result.error
+    run = _history(tmp_path)[-1]
+    assert run["refreshes"] == 2 and run["skystone_spent"] == 6 and run["failures"] == 1
+    assert sim.confirms == 2 and sim.skystone == 1000 - 6
+    assert run["pages"] == 3 and "最多刷新次数" in run["stop_reason"]
+
+
+def test_target_not_bought_twice_stops_instead_of_refreshing(tmp_path, monkeypatch):
+    """CR06-4：确认框价格一直读错（读数稳定不符），两次都没买成、它还在列表里：停止，不刷新把它刷掉。"""
+    orig = page.read_buy_dialog
+    monkeypatch.setattr(page, "read_buy_dialog", lambda vision, frame: None if (d := orig(vision, frame)) is None
+                        else dataclasses.replace(d, price=d.price + 10_000))
+    sim = ShopSim("shop", first_list="B", confirm="ok")
+    result = _run(sim, tmp_path, monkeypatch, dry_run=False, max_refreshes=3,
+                  targets=[{"name": "灿烂精髓长袍", "price": BUY_PRICE}])
+    assert result.ok, result.error
+    run = _history(tmp_path)[-1]
+    assert sim.history.count("secret_shop_buy_confirm") == 2 and sim.confirms == 0  # 没点确认，也没刷新
+    assert run["refreshes"] == 0 and run["purchases"] == [] and run["failures"] == 2
+    assert "灿烂精髓长袍 试了 2 次都没买成" in run["stop_reason"]
+
+
+def test_two_unnamed_targets_on_one_page_both_handled(tmp_path, monkeypatch):
+    """CR06-5：同一页两件目标的名字都没读出来（按图标认出）：两件都要处理，不能因为名字都是空串跳过第二件。"""
+    orig = page.scan_items
+    icons = {"友情点数": "item/a", "破灭精髓鞋子": "item/b"}
+
+    def scan_items(vision, frame, _icons):
+        return [dataclasses.replace(it, name="", icons=frozenset({icons[it.name]})) if it.name in icons else it
+                for it in orig(vision, frame, [])]
+
+    monkeypatch.setattr(page, "scan_items", scan_items)
+    sim = ShopSim("shop", first_list="B")
+    result = _run(sim, tmp_path, monkeypatch, targets=[{"name": "友情点数", "icon": "item/a"},
+                                                       {"name": "破灭精髓鞋子", "price": 560_000, "icon": "item/b"}])
+    assert result.ok, result.error
+    assert [(p["name"], p["price"]) for p in _history(tmp_path)[-1]["would_buy"]] == [
+        ("友情点数", 18_000), ("破灭精髓鞋子", 560_000)]
+
+
 def test_stop_signal_saves_stats(tmp_path, monkeypatch):
     sim = ShopSim("shop", first_list="A", confirm="ok")
-    result = _run(sim, tmp_path, monkeypatch, dry_run=False, max_refreshes=100, timeout=2, targets=[])
+    result = _run(sim, tmp_path, monkeypatch, dry_run=False, max_refreshes=100, timeout=2, targets=NOTHING)
     assert result.status is TaskStatus.TIMEOUT
     run = _history(tmp_path)[-1]
     assert "TaskTimeout" in run["stop_reason"] and run["ended"]
@@ -484,9 +581,6 @@ def test_settle_list_lets_closing_dialog_fade(tmp_path):
 
 
 # ---------------------------------------------------------------- 没出就停 / 换世界频道（B12）
-
-NOTHING = [{"name": "不存在的商品"}]  # 每页都「没出」
-
 
 def _assert_chat_safe(sim):
     assert DANGER not in sim.history  # 从没点底部发消息的输入框 / 「输入」
