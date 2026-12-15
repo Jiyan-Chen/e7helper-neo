@@ -604,15 +604,24 @@ class _Search:
 
     def pair_priors(self, parent: tuple[int, ...], n_at: int, ids: list[int], prior: np.ndarray,
                     moves: list[_Move]) -> None:
-        """对手连选两名：组合的先验 q(a)·q(b|a) + q(b)·q(a|b)，q(·|a) 是对手选了 a 之后选人头给的。"""
+        """对手连选两名：组合的先验 p(a)·q(b|a) + p(b)·q(a|b)，q(·|a) 是对手选了 a 之后选人头给的，p = 先选的边际。
+        这一轮第一手的训练标签是集合标签（两名各 0.5，`encode.pick_targets`），所以 prior q = ½·(p + p·C)
+        （C[a, b] = q(b|a)），在候选集上反解 p = 2q(I + C)^{-1}（负的截到 0）。"""
         if not ids:
             return
         fills = np.array([parent + (a,) for a in ids], dtype=np.int64)
         cond = self.main.forward(self.lines(fills), [n_at + 1], n_at + 1).probs
         row = {a: k for k, a in enumerate(ids)}
+        c = cond[:, ids]
+        q = 2.0 * np.asarray(prior, dtype=np.float64)[ids]
+        try:
+            first = np.linalg.solve(np.eye(len(ids)) + c.T, q)
+        except np.linalg.LinAlgError:
+            first = np.linalg.lstsq(np.eye(len(ids)) + c.T, q, rcond=None)[0]
+        first = np.maximum(first, 0.0)
         for mv in moves:
             a, b = mv.ids
-            mv.prior = float(prior[a] * cond[row[a], b] + prior[b] * cond[row[b], a])
+            mv.prior = float(first[row[a]] * cond[row[a], b] + first[row[b]] * cond[row[b], a])
 
     def their_moves(self, parent: tuple[int, ...], n_at: int, ids: list[int], prior: np.ndarray) -> list[_Move]:
         mv = self.moves(n_at, ids, prior, mine=False)

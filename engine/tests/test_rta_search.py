@@ -88,6 +88,34 @@ def test_pair_round_and_per_hero_ranking():
     assert len({h["code"] for h in heroes}) == len(heroes)
 
 
+def test_their_pair_prior_matches_set_label():
+    """CR05-1：对手两手回合，模型「学对」时第一手的先验是集合标签的边际 q = (先选 + 后选) / 2、第二手是条件分布
+    q(b|a)；组合先验要还原成真实的组合概率 P(a 先 b 后) + P(b 先 a 后)。先后很不对称（a 几乎总是先选）时旧公式
+    q(a)q(b|a) + q(b)q(a|b) 差得多。"""
+    from types import SimpleNamespace
+
+    ids = [5, 6, 7, 8]
+    joint = np.array([[0, .30, .10, .05],  # joint[i, j] = 先选 ids[i]、后选 ids[j]
+                      [.02, 0, .08, .02],
+                      [.01, .15, 0, .12],
+                      [.01, .04, .10, 0]])
+    first, second = joint.sum(axis=1), joint.sum(axis=0)
+    size = 12
+    prior = np.zeros(size)
+    prior[ids] = (first + second) / 2
+    cond = np.zeros((len(ids), size))
+    cond[:, ids] = joint / first[:, None]
+    fake = SimpleNamespace(main=SimpleNamespace(forward=lambda h, ws, ps: SimpleNamespace(probs=cond)),
+                           lines=lambda fills: fills)
+    moves = [search._Move((ids[i], ids[j]), [(ids[i], ids[j])], "one") for i in range(4) for j in range(i + 1, 4)]
+    search._Search.pair_priors(fake, (), 3, ids, prior, moves)
+    want = [joint[i, j] + joint[j, i] for i in range(4) for j in range(i + 1, 4)]
+    got = [mv.prior for mv in moves]
+    assert np.allclose(got, want, atol=1e-12)
+    old = [prior[ids[i]] * cond[i, ids[j]] + prior[ids[j]] * cond[j, ids[i]] for i in range(4) for j in range(i + 1, 4)]
+    assert max(abs(o - w) for o, w in zip(old, want)) > 0.05
+
+
 def test_protected_round_picks_the_better_order():
     # 位置越靠后权重越大：先手第 4–5 手里第 5 手是保护位，强的那名放第 5 手更好
     m = FakeModel(STRENGTH, POP, order=0.5)
@@ -387,7 +415,9 @@ def test_truncated_layers_are_not_compared(monkeypatch):
     # 比第一名高，但不能拿来比：不标「差距不明显」，gap 只和同一层的第一名比（不为正）
     orig = search._Search.level2
     monkeypatch.setattr(search._Search, "level2", lambda self, cands, n1: orig(self, cands[:1], n1))
-    recs = advisor().advise(state([]), "F")["recommend"]
+    # 热度稍微错开：全一样时对手回应的先验完全并列，第 3 层算哪几个回应只取决于浮点误差（CR05-1 的反解会带进误差）
+    pop = {c: -0.001 * i for i, c in enumerate(CODES[:29])} | {RARE: -10.0}
+    recs = advisor(FakeModel(STRENGTH, pop)).advise(state([]), "F")["recommend"]
     top = recs[0]
     assert top["depth"] == 3 and all(r["depth"] == 1 for r in recs[1:])
     assert any(r["score"] > top["score"] for r in recs[1:])  # 确实出现了浅层分数比第一名高的情况
