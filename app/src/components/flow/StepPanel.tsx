@@ -2,6 +2,7 @@
 import { Copy, Crosshair, ScanSearch, Trash2, X } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { Check } from "@/components/ui/Check";
+import { NumberInput } from "@/components/ui/NumberInput";
 import { Select } from "@/components/ui/Select";
 import { toast } from "@/components/ui/Toast";
 import { api, errorMessage } from "@/lib/api";
@@ -329,25 +330,15 @@ function Toggle({ checked, onChange, label, hint }: { checked: boolean; onChange
   );
 }
 
-/** 数字输入：输入过程中保留原文，合法时才提交。 */
 export function Num({ value, onChange, min, max, suffix, int, label }: {
   value: number; onChange: (v: number) => void; min: number; max: number; suffix?: string; int?: boolean; label?: string;
 }) {
-  const [text, setText] = useState(String(value));
-  const [bad, setBad] = useState(false);
-  useEffect(() => setText(String(value)), [value]);
   return (
     <span className="flex items-center gap-1.5">
       {label && <span className="text-xs text-faint">{label}</span>}
-      <input className="field num h-8 w-20 text-right" inputMode="decimal" value={text} aria-invalid={bad} aria-label={label ?? suffix ?? "数值"}
-        title={`${min}–${max}`}
-        onChange={(e) => {
-          setText(e.target.value);
-          const n = Number(e.target.value);
-          const okNum = e.target.value.trim() !== "" && Number.isFinite(n) && n >= min && n <= max && (!int || Number.isInteger(n));
-          setBad(!okNum);
-          if (okNum) onChange(n);
-        }} />
+      <NumberInput className="h-8 w-20" label={label ?? suffix ?? "数值"} value={value}
+        rules={{ kind: int ? "integer" : "number", minimum: min, maximum: max, nullable: false }}
+        onChange={(v) => { if (v !== null) onChange(v); }} />
       {suffix && <span className="text-sm text-muted">{suffix}</span>}
     </span>
   );

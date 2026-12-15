@@ -14,7 +14,9 @@ export function SettingsPage() {
   const device = status?.device;
   const busy = !!status?.task;
   const [working, setWorking] = useState(false);
-  const { data: inst, error: instError, refetch } = useQuery({ queryKey: qk.instances, queryFn: () => api().instances(), retry: 0 });
+  const { data: inst, error: instError, refetch } = useQuery({
+    queryKey: qk.instances, queryFn: () => api().instances(), retry: 0, refetchInterval: 5000,
+  });
 
   const run = async (fn: () => Promise<unknown>, ok: string) => {
     setWorking(true);

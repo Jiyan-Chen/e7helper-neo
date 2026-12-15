@@ -1,11 +1,12 @@
 // 按 config_schema 自动生成的设置表单。每个字段一行（仿邮件列表），控件在右侧。
 import { Plus, Settings2, Trash2 } from "lucide-react";
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect } from "react";
 import { Check } from "@/components/ui/Check";
+import { NumberInput } from "@/components/ui/NumberInput";
 import { Select } from "@/components/ui/Select";
 import { isDev } from "@/lib/env";
 import type { FieldErrors } from "@/lib/hooks";
-import { checkNumber, emptyItem, type Field } from "@/lib/schema";
+import { emptyItem, type Field } from "@/lib/schema";
 import { cn } from "@/lib/utils";
 import type { ModuleUI } from "@/modules/types";
 
@@ -126,7 +127,7 @@ function Control({
       );
     case "integer":
     case "number":
-      return <NumberInput field={field} value={value} onChange={onChange} disabled={disabled} error={error} />;
+      return <NumberInput rules={field} label={field.label} value={value} onChange={onChange} disabled={disabled} error={error} showHint className="w-24 text-base" />;
     case "string":
       return (
         <input className="field w-56" value={String(value ?? "")} disabled={disabled} aria-label={field.label}
@@ -135,46 +136,6 @@ function Control({
     default:
       return <span className="text-xs text-faint">不支持编辑</span>;
   }
-}
-
-/** 数字输入：输入过程中保留原文，合法时才提交。 */
-function NumberInput({
-  field, value, onChange, disabled, error, className,
-}: {
-  field: Field;
-  value: unknown;
-  onChange: (v: unknown) => void;
-  disabled?: boolean;
-  error?: string;
-  className?: string;
-}) {
-  const [text, setText] = useState(value === null || value === undefined ? "" : String(value));
-  const [local, setLocal] = useState<string | null>(null);
-  useEffect(() => setText(value === null || value === undefined ? "" : String(value)), [value]);
-  const range =
-    field.minimum !== undefined && field.maximum !== undefined ? `${field.minimum}–${field.maximum}`
-      : field.minimum !== undefined ? `≥ ${field.minimum}` : field.maximum !== undefined ? `≤ ${field.maximum}` : "";
-  return (
-    <div className="flex flex-col items-end gap-0.5">
-      <input
-        className={cn("field num w-24 text-right text-base", className)}
-        inputMode="numeric"
-        value={text}
-        disabled={disabled}
-        aria-label={field.label}
-        aria-invalid={!!(local || error)}
-        placeholder={field.nullable ? "不限" : undefined}
-        onChange={(e) => {
-          const t = e.target.value.trim();
-          setText(e.target.value);
-          const problem = checkNumber(field, t);
-          setLocal(problem);
-          if (!problem) onChange(t === "" ? null : Number(t));
-        }}
-      />
-      <span className={cn("text-[11px]", local ? "text-bad" : "text-faint")}>{local ?? range}</span>
-    </div>
-  );
 }
 
 /** 对象数组：表格，每行一项。 */
@@ -211,7 +172,7 @@ function ArrayField({
               {cols.map((c) => (
                 <td key={c.key} className="px-1">
                   {c.kind === "integer" || c.kind === "number" ? (
-                    <NumberInput field={c} value={item[c.key]} onChange={(v) => setItem(i, c.key, v)} className="w-32" />
+                    <NumberInput rules={c} label={c.label} value={item[c.key]} onChange={(v) => setItem(i, c.key, v)} showHint className="w-32 text-base" />
                   ) : c.kind === "boolean" ? (
                     <Check checked={item[c.key] === true} onChange={(v) => setItem(i, c.key, v)} label={c.label} />
                   ) : (

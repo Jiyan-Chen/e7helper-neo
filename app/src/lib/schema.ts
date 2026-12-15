@@ -106,8 +106,10 @@ export function emptyItem(children: Field[]): Record<string, unknown> {
   return out;
 }
 
+export type NumberRules = Pick<Field, "kind" | "nullable" | "minimum" | "maximum">;
+
 /** 数字输入的校验：返回错误文字或 null。 */
-export function checkNumber(f: Field, v: unknown): string | null {
+export function checkNumber(f: NumberRules, v: unknown): string | null {
   if (v === null || v === undefined || v === "") return f.nullable ? null : "必须填写";
   const n = Number(v);
   if (!Number.isFinite(n)) return "请输入数字";
