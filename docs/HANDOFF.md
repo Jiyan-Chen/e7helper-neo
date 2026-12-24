@@ -1,6 +1,6 @@
 # HANDOFF
 
-> 新会话从这里读起。上次更新：2026-12-24（**B12d 新字体重采模板：✅ 已通过**，PR 等用户合并。游戏 2026-12-10 换了中文字体，带文字的模板已按真机重采。**没有排定的下一块**，见「下一块」。12 月中旬的全量评审和 FX 系列修复（PR #4–#8）已合进 main，本文件没有逐条记）
+> 新会话从这里读起。上次更新：2026-12-24（**B12d 新字体重采模板：✅ 已通过**，PR #14 已合并。游戏 2026-12-10 换了中文字体，带文字的模板已按真机重采。**没有排定的下一块**，见「下一块」。12 月中旬的全量评审和 FX 系列修复（PR #4–#8）已合进 main，本文件没有逐条记）
 
 ## 当前进度
 - **B01 骨架 + 模块契约 + MuMu 设备层**：✅ 已通过，记录见 [reviews/B01.md](reviews/B01.md)。
@@ -611,8 +611,7 @@ ROADMAP 里没有排定的下一块。可选的（开工前都先和用户确认
 - **图标并发下载偶发「拒绝访问」**：已在另一个会话里修（分支 `claude/goofy-albattani-94f0ce`），等用户审核。
 - **B14k 留下的两条**（审核时没定）：① 先动概率的占位不排除已选 / 被预禁的英雄（偏差平均 −0.07、最大 0.61 个点）；② 英雄数据更新时镜像被劫持返回 HTML 不换源（要先问用户在国内点「更新」时见没见过「下载的数据不是 JSON」）。评审结论里其余不修的在本地 `.ai/reviews/CR-filtered.md`。
 - **还没评审的代码**：这次全量评审只做了 RTA 和英雄数据；其余（日常自动化模块、API、GUI 等）要不要评审、怎么排，等用户说。评审任务卡照 `.ai/tasks/CR-brief.md` 的写法，按 `AGENTS.md` 的口径。
-- **B14k 的提交还没推送**（本地 main `d39f821` 比 `origin/main` 多 `49ab593` 和 4 次修复合并），审核记录 / ROADMAP / HANDOFF 的改动没提交；下次发版前一起推。
-- **可以清理的**（用户同意后再删）：`.claude/worktrees/agent-*` 4 个 worktree 和分支 `worktree-agent-*`（都已合进 main；其中两个被标成 locked）、`refs/review/CR-*` 5 个评审基线 ref；Linux 沙盒里的 `scratchpad/review-head`、`scratchpad/old-49ab` 两个临时 worktree。
+- B14k 已经走 PR 合进 GitHub（[#3](https://github.com/Jiyan-Chen/e7helper-neo/pull/3)，合并提交 `01c66f9`），本地 main 和 `origin/main` 一致。B14k 用过的 4 个子代理 worktree、`worktree-agent-*` 分支、`refs/review/CR-*` 评审基线和 Linux 沙盒里的两个临时 worktree 都已删掉（逐个 `git worktree remove`，没跑 `prune`）；`.claude/worktrees/` 只剩 `b14b-rta-winrate-model-2f2020`（GPU 训练环境，别删），本地只剩 `main`。
 - **B14f RTA：画面识别**：见下面「之后：B14f」；什么时候开工等用户说，开工时先问拆法。
 - **ss22 重训**：ss22 按前几季的间隔约 12 月中开（没核实）。开赛、新英雄养成后照「重训流程」做；**要不要采国际服每次先问用户**（`engine/tools/rta_crawl_shards.ps1`）。B14i2 起重训后多跑一个 `tools/rta_ban_mix.py`；顺带用 B14j3 的 `calib.py` 量一次尾部，记下数字就行（用户定不做尾部校准）。
 - **B14d2**（站位 / 快速分析 / 英雄统计）：等 ss22 数据重采后再做（用户意见）。
