@@ -68,12 +68,14 @@ MENU_ROW_RECEIVED, MENU_ROW_REMAIN = Rect(168, 663, 370, 60), Rect(168, 727, 370
 MENU_ASC, MENU_DESC = Rect(442, 735, 46, 46), Rect(486, 735, 46, 46)
 # 合成画面：(新截图, 区域)。排序栏、菜单从 2026-12-14 真机截图裁
 _BAR, _MENU = Rect(160, 800, 270, 65), Rect(150, 640, 410, 165)
+_ROWS = Rect(150, 100, 1430, 670)  # 邮件列表：降序时各行的剩余时间也要是降序（模块看行序判断排没排好）
 SORT_LAYERS = {
     "mail_sort_received": [("daily_mail_sort_received", _BAR)],
-    "mail_sort_desc": [("daily_mail_sort_remain_desc", _BAR)],
+    "mail_sort_desc": [("daily_mail_sort_remain_desc", _BAR), ("daily_mail_sort_remain_desc", _ROWS)],
     "mail_menu_received": [("daily_mail_sort_received", _BAR), ("daily_mail_sort_menu_received", _MENU)],
-    "mail_menu_desc": [("daily_mail_sort_remain_desc", _BAR), ("daily_mail_sort_menu_remain_desc", _MENU)],
-    "mail_menu_asc": [("daily_mail_sort_menu_remain_asc", _MENU)],  # 排序栏保留底图（旧字体的「剩余时间」）
+    "mail_menu_desc": [("daily_mail_sort_remain_desc", _BAR), ("daily_mail_sort_remain_desc", _ROWS),
+                       ("daily_mail_sort_menu_remain_desc", _MENU)],
+    "mail_menu_asc": [("daily_mail_sort_menu_remain_asc", _MENU)],  # 排序栏保留底图（「剩余时间」）
 }
 
 

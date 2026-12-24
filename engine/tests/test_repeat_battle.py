@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from game_sim import load_fixture
-from rb_sim import DANGER, HUNT_ROWS, TIER_CARDS, RbSim
+from rb_sim import DANGER, HUNT_ROWS, PREP_SCREENS, TIER_CARDS, RbSim
 
 from e7helper.core.geometry import Rect
 from e7helper.core.runtime import Humanize, Runtime, TaskStatus
@@ -773,7 +773,7 @@ def test_live_swallowed_start_is_not_counted(tmp_path, monkeypatch):
 
 
 def test_live_unknown_popup_after_start_stops(tmp_path, monkeypatch):
-    """点战斗开始后出现认不出的静止弹窗（例如背包已满，还没采到截图）：停止并记为失败，不乱点。"""
+    """点战斗开始后出现认不出的静止弹窗：停止并记为失败，不乱点。"""
     sim = RbSim("lobby", energy=100, start="ok")
     orig = sim.tap
 
@@ -788,6 +788,24 @@ def test_live_unknown_popup_after_start_stops(tmp_path, monkeypatch):
     assert result.status is TaskStatus.FAILED, result.error
     assert "认不出的弹窗" in result.error
     assert sim.screen == "secret_shop_buy_confirm" and sim.backs == 0
+
+
+def test_live_bag_full_on_auto_start(tmp_path, monkeypatch):
+    """B12d：背包已满时点托管「开始」：关掉提示框和设置框，写明原因停下。"""
+    sim = RbSim("lobby", energy=100, auto_start="bag_full")
+    result = _run(sim, tmp_path, monkeypatch, dry_run=False, manual=False)
+    assert result.status is TaskStatus.FAILED and "装备背包已满" in result.error
+    assert DANGER not in sim.history and sim.auto_starts == [] and sim.bag_closes == 1
+    assert sim.screen in PREP_SCREENS
+
+
+def test_live_bag_full_on_battle_start(tmp_path, monkeypatch):
+    """B12d：背包已满时点「战斗开始」：关掉提示框，写明原因停下。"""
+    sim = RbSim("lobby", energy=100, start="bag_full")
+    result = _run(sim, tmp_path, monkeypatch, dry_run=False, auto_battle=False)
+    assert result.status is TaskStatus.FAILED and "装备背包已满" in result.error
+    assert DANGER not in sim.history and (sim.starts, sim.battles, sim.bag_closes) == (1, 0, 1)
+    assert _history(tmp_path)[-1]["battles"] == []
 
 
 def test_live_lobby_during_battle_stops_at_once(tmp_path, monkeypatch):

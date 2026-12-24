@@ -320,7 +320,8 @@ def test_dry_run_probe_dialogs_only_cancels(tmp_path, monkeypatch, fast):
     result = _run(sim, tmp_path, monkeypatch, shop_probe_dialogs=True, shop_items=["core", "molagora", "free"])
     assert result.status is TaskStatus.SUCCEEDED, result.error
     assert sim.purchases == [] and DANGER not in sim.history
-    assert sim.dialogs_opened == 3 and sim.cancels == 3
+    assert sim.dialogs_opened == 2 and sim.cancels == 2
+    assert sim.free_taps == 0  # 免费商品点卡片就领了：演练不点
 
 
 def test_live_buys_everything(tmp_path, monkeypatch, fast):
@@ -359,9 +360,36 @@ def test_live_reward_popup_for_every_item(tmp_path, monkeypatch, fast):
     assert "daily_shop_reward" in sim.history
 
 
-def test_live_free_without_reward_is_not_counted(tmp_path, monkeypatch, fast):
+@pytest.mark.parametrize("free_dialog", [False, True])
+def test_live_free_is_claimed(tmp_path, monkeypatch, fast, free_dialog):
+    """免费商品点卡片直接领取（B12d）；先弹购买框的旧流程也照样能领。"""
+    sim = ShopSim(free_dialog=free_dialog)
+    result = _run(sim, tmp_path, monkeypatch, dry_run=False, shop_items=["free"])
+    assert result.status is TaskStatus.SUCCEEDED, result.error
+    assert DANGER not in sim.history and _bought(sim) == [("general", "普琳每日免费商品", 1)]
+    assert (sim.free_taps, sim.dialogs_opened) == ((0, 1) if free_dialog else (1, 0))
+    run = _history(tmp_path)[-1]
+    assert len(run["shop_buys"]) == 1 and run["failures"] == 0
+    assert "shop:free" in _ledger(tmp_path)["done"]
+
+
+@pytest.mark.parametrize("times", [1, 2])
+def test_live_free_network_retry_is_counted(tmp_path, monkeypatch, fast, times):
+    """点免费商品时断网：重试成功后直接领取，照样记为买到，不算失败、不再点第二次（GPT 评审）。"""
+    sim = ShopSim(free_network=times)
+    result = _run(sim, tmp_path, monkeypatch, dry_run=False, shop_items=["free"])
+    assert result.status is TaskStatus.SUCCEEDED, result.error
+    assert DANGER not in sim.history and sim.free_taps == 1
+    assert _bought(sim) == [("general", "普琳每日免费商品", 1)]
+    run = _history(tmp_path)[-1]
+    assert len(run["shop_buys"]) == 1 and run["failures"] == 0
+    assert "shop:free" in _ledger(tmp_path)["done"]
+
+
+@pytest.mark.parametrize("free_dialog", [False, True])
+def test_live_free_without_reward_is_not_counted(tmp_path, monkeypatch, fast, free_dialog):
     """免费商品没有货币可核对：没看到获得奖励就不算买到。"""
-    sim = ShopSim(reward="none")
+    sim = ShopSim(reward="none", free_dialog=free_dialog)
     result = _run(sim, tmp_path, monkeypatch, dry_run=False, shop_items=["free"])
     assert DANGER not in sim.history and len(sim.purchases) == 1
     run = _history(tmp_path)[-1]
@@ -451,7 +479,7 @@ def test_live_overcharge_is_anomaly(tmp_path, monkeypatch, fast):
 
 
 def test_live_eaten_buy_is_not_counted(tmp_path, monkeypatch, fast):
-    sim = ShopSim(buy="eat")
+    sim = ShopSim(buy="eat", free_dialog=True)
     result = _run(sim, tmp_path, monkeypatch, dry_run=False, shop_items=["free", "energy"])
     assert DANGER not in sim.history and sim.purchases == []
     run = _history(tmp_path)[-1]
@@ -462,7 +490,7 @@ def test_live_eaten_buy_is_not_counted(tmp_path, monkeypatch, fast):
 
 def test_live_eaten_once_is_retried(tmp_path, monkeypatch, fast):
     """CR-03 G4：第一次点购买被吞（购买框还在 → 点取消），第二次能买：留在待买列表里再试一次，买到。"""
-    sim = ShopSim(buy="eat_once")
+    sim = ShopSim(buy="eat_once", free_dialog=True)
     result = _run(sim, tmp_path, monkeypatch, dry_run=False, shop_items=["free"])
     assert result.status is TaskStatus.SUCCEEDED, result.error
     assert DANGER not in sim.history
@@ -474,7 +502,7 @@ def test_live_eaten_once_is_retried(tmp_path, monkeypatch, fast):
 
 def test_live_eaten_retries_at_most_max_attempts(tmp_path, monkeypatch, fast):
     """一直被吞：同一件商品最多点 MAX_ATTEMPTS 次购买，之后跳过（不死循环）。"""
-    sim = ShopSim(buy="eat")
+    sim = ShopSim(buy="eat", free_dialog=True)
     result = _run(sim, tmp_path, monkeypatch, dry_run=False, shop_items=["free"])
     assert result.status is TaskStatus.SUCCEEDED, result.error
     assert sim.purchases == [] and sim.dialogs_opened == shop.MAX_ATTEMPTS

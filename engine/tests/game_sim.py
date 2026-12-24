@@ -14,6 +14,7 @@ import numpy as np
 from e7helper.core.geometry import Rect, Scaler
 from e7helper.core.imageio import read_image
 from e7helper.device import Device
+from reskin import reskin
 
 FIXTURES = Path(__file__).parent / "fixtures"
 DANGER = "DANGER"
@@ -58,7 +59,7 @@ _cache: dict[tuple[str, tuple[int, int]], np.ndarray] = {}
 def load_fixture(name: str, size: tuple[int, int] = (1600, 900)) -> np.ndarray:
     key = (name, size)
     if key not in _cache:
-        img = read_image(FIXTURES / f"{name}.png")
+        img = reskin(name, read_image(FIXTURES / f"{name}.png"))  # 旧截图换成新字体（B12d）
         if size != (1600, 900):
             img = cv2.resize(img, size, interpolation=cv2.INTER_AREA if size[0] < 1600 else cv2.INTER_CUBIC)
         _cache[key] = img

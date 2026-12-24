@@ -5,10 +5,10 @@ import numpy as np
 import pytest
 from api_fakes import make_engine, wait_for
 from fastapi.testclient import TestClient
+from game_sim import load_fixture
 
 from e7helper.api import create_app
 from e7helper.core import paths
-from e7helper.core.imageio import read_image
 from e7helper.core.scene import default_detector
 
 TOKEN = "test-token"
@@ -68,7 +68,7 @@ def test_freeze_and_get_frame(client):
 
 
 def test_upload_frame_resizes_to_base(client):
-    small = cv2.resize(read_image("tests/fixtures/lobby.png"), (800, 450))
+    small = cv2.resize(load_fixture("lobby"), (800, 450))
     ok, buf = cv2.imencode(".png", small)
     r = client.post("/api/capture/frames/upload", content=buf.tobytes(), headers={"Content-Type": "application/octet-stream"})
     assert r.status_code == 200, r.text

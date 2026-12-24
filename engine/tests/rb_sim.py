@@ -45,6 +45,7 @@ RECOMMEND = Rect(655, 788, 250, 75)  # 准备界面「推荐配置」：会改�
 SETTLED_AREA = Rect(600, 600, 400, 120)
 SETUP_CHECK = Rect(697, 383, 38, 38)
 SETUP_MIN, SETUP_MINUS, SETUP_PLUS = Rect(693, 515, 66, 44), Rect(765, 515, 66, 44), Rect(1093, 515, 64, 44)
+BAG_CLOSE = Rect(740, 530, 120, 80)  # 「装备背包已满」框的「点击关闭」
 SETUP_START = Rect(655, 752, 285, 62)
 CONFIRM_CANCEL, CONFIRM_OK = Rect(542, 537, 246, 75), Rect(811, 537, 246, 75)
 ENERGY_CANCEL, ENERGY_BUY = Rect(542, 650, 246, 74), Rect(810, 650, 246, 74)
@@ -97,6 +98,7 @@ class RbSim(GameSim):
         self.count = self.step  # 托管份数框（叶子数）
         self.option = "leaf"  # 行动力不足框 / 购买光谱核心框选中的选项
         self.starts = 0
+        self.bag_closes = 0  # 关掉「装备背包已满」框的次数
         self.battles = 0
         self.auto_starts: list[tuple[int, int, int]] = []  # (份数框, 行动力或核心, 叶子)
         self.claims = 0
@@ -203,6 +205,13 @@ class RbSim(GameSim):
         if s in LOBBY.values():
             if _hit(LOBBY_BATTLE, bx, by):
                 self._go("rb_battle_menu")
+        elif s == "nf_bag_full":
+            if _hit(BAG_CLOSE, bx, by):
+                self.bag_closes += 1
+                if self.starts:
+                    self._prep()
+                else:
+                    self._go("rb_auto_setup")
         elif s == "rb_battle_menu":
             if _hit(MENU_HUNT, bx, by):
                 self._go("rb_hunt_list_end" if self.scrolled else "rb_hunt_list")
@@ -351,6 +360,9 @@ class RbSim(GameSim):
                 self.starts += 1
                 if self.start == "eat":
                     return
+                if self.start == "bag_full":
+                    self._go("nf_bag_full")
+                    return
                 if self.start != "ok":
                     self._go(DANGER)
                     return
@@ -372,7 +384,7 @@ class RbSim(GameSim):
         elif _hit(SETUP_PLUS, bx, by):
             self.count = min(100, self.count + self.step)
         elif _hit(SETUP_START, bx, by):
-            self._go("rb_auto_confirm")
+            self._go("nf_bag_full" if self.auto_start == "bag_full" else "rb_auto_confirm")
         elif _hit(CLOSE_AREA, bx, by):
             self._close_dialog()
 

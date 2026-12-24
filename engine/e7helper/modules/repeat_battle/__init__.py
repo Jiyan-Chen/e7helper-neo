@@ -66,7 +66,9 @@ DIALOG_WAIT = 6.0  # 点按钮后等框出现 / 消失
 SETTLE_WAIT = 15.0  # 点「结算」后等「结算完毕」（中间有「结算中」）
 VERIFY_TIMEOUT = 6.0  # 补充 / 开托管后等读数变化
 START_GRACE = 8.0  # 点了开始后还停在准备界面这么久，认为点击被吞
-UNKNOWN_POPUP = 4.0  # 点开始后出现认不出的弹窗（例如背包已满）超过这么久就停止
+POPUP_BAG_FULL = "rb_bag_full"  # 装备背包已满（开托管 / 开战时弹出，只有「点击关闭」）
+BAG_FULL = "装备背包已满，请整理或扩充背包后再运行"
+UNKNOWN_POPUP = 4.0  # 点开始后出现认不出的弹窗超过这么久就停止
 AUTO_REGEN = 2  # 核对时允许行动力自然回复的量
 LEAF_COST, LEAF_GAIN = 1, 80
 SKY_COST, SKY_GAIN = 30, 60
@@ -112,7 +114,7 @@ class RepeatBattleModule(TaskModule):
             Scene(RESULT, (q + "result/items", q + "result/ok"), note="结算：获得的道具"),
         ):
             sc.add_scene(scene, replace=True, first=True)
-        # first=True 插到最前，后加的优先判定：补充框 > 开始确认 > 结算完毕 > 设置框 > 进度框
+        # first=True 插到最前，后加的优先判定：背包已满 > 补充框 > 开始确认 > 结算完毕 > 设置框 > 进度框
         for popup in (
             Popup(POPUP_AUTO, (q + "auto/title",), Dismiss.at(*page.CLOSE_POINT),
                   note="托管进度框（点底部空白关闭，绝不点中断）"),
@@ -125,6 +127,9 @@ class RepeatBattleModule(TaskModule):
                   note="行动力不足（自动关闭时点取消）"),
             Popup(POPUP_CORE, (q + "core/title", q + "core/cancel"), Dismiss.tap(q + "core/cancel"),
                   note="购买光谱核心（自动关闭时点取消）"),
+            # 和「连接中断」同一种框，靠文字区分
+            Popup(POPUP_BAG_FULL, ("popup/tap_close",), Dismiss.tap("popup/tap_close"),
+                  text="背包已满", text_region=page.BAG_FULL_TEXT, note="装备背包已满 / 点击关闭"),
         ):
             sc.add_popup(popup, replace=True, first=True)
 
@@ -409,8 +414,18 @@ class RepeatBattleModule(TaskModule):
             return
         self.log.info("开托管：%s", setup)
         ctl.tap_match(setup.start, ref=f"{self.id}:auto/start", delay=False)
-        confirm = self._wait_for(lambda f: ctl.find("dialog/confirm", f) if ctl.detect(f).popup == POPUP_CONFIRM
-                                 else None, timeout=DIALOG_WAIT)
+
+        def probe(frame: np.ndarray):
+            popup = ctl.detect(frame).popup
+            if popup == POPUP_BAG_FULL:
+                return popup
+            return ctl.find("dialog/confirm", frame) if popup == POPUP_CONFIRM else None
+
+        confirm = self._wait_for(probe, timeout=DIALOG_WAIT)
+        if confirm == POPUP_BAG_FULL:
+            ctl.dismiss_popups(only=(POPUP_BAG_FULL,))
+            self._close_dialog()
+            raise RepeatAnomaly(f"开不了托管：{BAG_FULL}")
         if confirm is None:
             raise RepeatAnomaly(f"点开始后没有出现「是否开始托管战斗」（{ctl.last_state}）")
         ctl.sleep(0.2)
@@ -583,7 +598,7 @@ class RepeatBattleModule(TaskModule):
         """点开始后等到 CLEAR / 结算，返回 True；一直停在准备界面（点击被吞）返回 False。
 
         战斗中检查自动战斗；不按返回键（会打开暂停菜单）。只有网络异常立即重试；
-        还没进战斗就出现认不出的弹窗（例如背包已满）持续 UNKNOWN_POPUP 秒就停止；回到大厅（断线重进）立即停止。
+        还没进战斗就出现认不出的弹窗持续 UNKNOWN_POPUP 秒就停止；回到大厅（断线重进）立即停止。
         """
         cfg: RepeatBattleConfig = self.config
         ctl = self.ctl
@@ -613,11 +628,14 @@ class RepeatBattleModule(TaskModule):
             if state.popup in (POPUP_ENERGY, POPUP_CORE):
                 ctl.dismiss_popups(state=state)  # 点取消
                 raise StopRepeat(f"点战斗开始时弹出了{'「购买光谱核心」' if state.popup == POPUP_CORE else '「行动力不足」'}")
+            if state.popup == POPUP_BAG_FULL:
+                ctl.dismiss_popups(state=state, only=(POPUP_BAG_FULL,))
+                raise RepeatAnomaly(f"开不了战斗：{BAG_FULL}")
             if state.popup is not None:
                 # 过场（压暗的演出）在动，不算弹窗；静止的认不出的框才计时
                 popup_since = None if moving else (popup_since or now)
                 if popup_since is not None and not fought and now - popup_since >= UNKNOWN_POPUP:
-                    raise RepeatAnomaly(f"点战斗开始后出现认不出的弹窗（可能背包已满）：{state}")
+                    raise RepeatAnomaly(f"点战斗开始后出现认不出的弹窗：{state}")
                 if popup_since is not None and now - popup_since >= 10.0:
                     ctl.dismiss_popups(state=state)
                     popup_since = None
