@@ -7,17 +7,12 @@
 - secret_shop_refresh_confirm.png：点「立即更新」后的确认弹窗（其余部分被遮罩压暗）
 """
 
-from pathlib import Path
-
-import cv2
 import numpy as np
 import pytest
+from game_sim import load_fixture
 
 from e7helper.core.geometry import Rect
-from e7helper.core.imageio import read_image
 from e7helper.core.vision import Ocr, Vision, normalize_text
-
-FIXTURES = Path(__file__).parent / "fixtures"
 
 # 每张截图上应命中的模板及位置（只列 x, y；基准坐标）。未列出的模板都不应命中。
 EXPECTED: dict[str, dict[str, list[tuple[int, int]]]] = {
@@ -61,12 +56,7 @@ def vision() -> Vision:
 
 
 def _frame(name: str, size: tuple[int, int] | None = None) -> np.ndarray:
-    img = read_image(FIXTURES / f"{name}.png")
-    assert img.shape == (900, 1600, 3)
-    if size is not None:
-        interp = cv2.INTER_AREA if size[0] < 1600 else cv2.INTER_CUBIC
-        img = cv2.resize(img, size, interpolation=interp)
-    return img
+    return load_fixture(name, size or (1600, 900))
 
 
 def test_all_templates_exist(vision):
@@ -146,7 +136,7 @@ def test_ocr_chinese_line(ocr):
 
 
 def test_ocr_detect_dialog_text(ocr):
-    frame = _frame("secret_shop_refresh_confirm")
+    frame = _frame("nf_secret_shop_refresh")  # 真机新字体原图：换过字的旧截图会残留半个旧问号
     assert normalize_text(ocr.read_text(frame, Rect(500, 360, 600, 90))) == normalize_text("要消耗天空石立即更新吗？")
     texts = [r.text for r in ocr.read(frame, Rect(520, 520, 560, 110))]
     assert texts == ["取消", "确认"]

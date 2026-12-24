@@ -80,6 +80,12 @@ python -m uv run e7helper ocr [-f x.png] [-r x,y,w,h] [--line | --number]
 ```
 `capture` 保存后会立即回验：报告原位置分数，以及检索区域内其他位置的最高分（高于阈值时会给出警告）。
 
+游戏换字体 / 换界面时（B12d）：
+1. 重截 `tests/fixtures/nf_*.png`，跑 `tests/test_new_font.py` 看哪些模板认不出。这些图是真机原图，不能做换字处理。
+2. 把要重采的旧模板拷进 `tests/fixtures/old_font/<module_id>/cn/`，再重采。
+3. 在 `engine/` 下运行 `python tests/reskin.py`：其余旧截图读入时会按它生成的表换成新字体，只用来测页面逻辑。
+4. 走不到的界面，把模板写进 `test_new_font.py` 的 `PENDING`。
+
 ## 事件总线 `e7helper.core.events`（B03）
 进程内发布/订阅。`EventBus.subscribe(topic, callback, threaded=False, maxsize=1)`，`*` 订阅全部主题。
 - 同步订阅在发布者线程里直接调用；`threaded=True` 时在独立线程里处理，队列满时丢最旧的（帧用 maxsize=1，只看最新帧）。
@@ -556,6 +562,7 @@ pnpm bundle                                                       # = tauri buil
 - `CATALOG`：每件商品的名字、所在页、货币、单价（越买越贵的为 None）、限购上限、每日 / 每周。同名商品用上限和价格图标区分（一般页有一张用生命之叶买的光谱核心）。
 - 只用 免费 / 友情点数 / 行动力 / 银光传承石 / 竞技场点数；价格图标认不出的（天空石、生命之叶、传承石）一律不买。
 - 点「购买」前核对购买框（名字、货币、剩余次数、数量条按「最多」、总价 = 单价 × 数量、够付）；买完核对天空石不变、付款货币正好减少总价（行动力允许少减 3 点，自然恢复），核对不过立即停止整个任务。「获得奖励」框只有部分商品有（入场券类只在顶部飘一条提示），出现就点击关闭，只有免费商品要求看到它。
+- 免费商品点卡片就直接领取，不弹购买框（B12d 实测；仍兼容先弹购买框的流程）。演练时不点它的卡片，开了 `shop_probe_dialogs` 也不点。
 - 亲密度献礼选择箱每周只买 `shop_affinity_weekly`（默认 5）次，按卡片上的「剩余/上限」算。
 - 内部字段：`shop_affinity_weekly`、`shop_max_buys`、`shop_probe_dialogs`。模板在 `assets/daily/cn/shop/`；流程守卫引用 `daily:shop/dlg/*`。
 

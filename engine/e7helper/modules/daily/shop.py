@@ -12,6 +12,7 @@
 - 买完核对：顶栏天空石不变；付款货币正好减少总价（行动力会自然恢复，允许少减 3 点）；免费的要出现「获得奖励」。
   「获得奖励」框只有部分商品有（行动力这类入场券只在顶部飘一条提示），出现了就点击关闭。
   天空石变了或扣的数不对 → `DailyAnomaly`，整个任务立即停止。
+- 免费商品点卡片就直接领取、不弹购买框（B12d 实测），所以演练时绝不点它的卡片。
 - 亲密度献礼选择箱越买越贵，每周只买 `shop_affinity_weekly`（默认 5）次（按卡片上的「剩余/上限」算买了几次）。
 - 购买框、获得奖励框注册成模块弹窗：自动关闭时购买框点取消，获得奖励框点「点击关闭」。
 - dry_run 只导航和识别，记下会买什么，不点购买（shop_probe_dialogs 时打开购买框核对后点取消）。
@@ -49,6 +50,7 @@ EXCHANGE = "daily_shop_exchange"  # 商店 › 交易所（页签：竞技场 / 
 POPUP_BUY = "daily_shop_buy"  # 购买商品框（有数量条）
 POPUP_BUY1 = "daily_shop_buy1"  # 购买商品框（只能买 1 个 / 越买越贵）
 POPUP_REWARD = "daily_shop_reward"  # 获得奖励（成功购买商品）
+CLAIMED = "claimed"  # 点卡片后没有购买框、直接领取了
 POPUP_NETWORK = "network"
 SCENES = (SHOP, STORE, EXCHANGE)  # 可以从这些界面回到大厅
 
@@ -59,6 +61,7 @@ LIST_DIFF = 2.0  # 列表区域缩略图帧差小于这个值算停稳
 LIST_STILL = 0.4
 POPUP_GRACE = 1.0
 DIALOG_WAIT = 5.0  # 点卡片后等购买框
+NETWORK_WAIT = 60.0  # 点卡片后一直断网，最多重试这么久
 DIALOG_SETTLE = 0.15
 REWARD_WAIT = 10.0  # 点购买后最多等这么久回到列表
 DIALOG_EATEN = 4.0  # 点了购买这么久购买框还在，认为点击被吞
@@ -328,7 +331,7 @@ class Shop:
                 self.log.info("  %s：%s不够（持有 %s，单价 %s）", spec.label, page.CURRENCY_LABELS[spec.currency],
                               held, card.price)
                 return False
-        if cfg.dry_run and not cfg.shop_probe_dialogs:
+        if cfg.dry_run and (spec.currency is FREE or not cfg.shop_probe_dialogs):  # 免费商品点卡片就领了
             count = want if want is not None else 1
             if spec.currency is not FREE and card.price:
                 count = min(count, held // card.price)  # 数量条「最多」也是按买得起的算
@@ -361,7 +364,10 @@ class Shop:
         """打开购买框、核对、点购买、核对结果。返回（买到的个数，还剩几次）；买到 0 个 = 没买成；
         None = 核对不过或 dry-run，没点购买。"""
         ctl = self.ctl
-        dialog = self._open_dialog(card)
+        dialog = self._open_dialog(card, claims=spec.currency is FREE)
+        if dialog is CLAIMED:
+            self.log.info("%s：点卡片直接领取（顶栏：%s）", spec.label, top)
+            return self._settle(spec, None, 1, 1, top)
         if dialog is None:
             self.m._fail(f"点了{spec.label}，购买框没出现（{ctl.last_state}）")
             self._back_to_list()
@@ -386,21 +392,24 @@ class Shop:
         self.log.info("购买 %s（顶栏：%s）", dialog, top)
         ctl.sleep(DIALOG_SETTLE)
         ctl.tap_match(dialog.buy, ref="shop/dlg/buy", delay=False)
-        rewarded = self._wait_result()
-        ctl.sleep(TOP_SETTLE)
-        after = self._read_top()
-        ok = self._verify(spec, dialog, top, after, rewarded)
         remaining = dialog.remaining if dialog.remaining is not None else want
-        if not ok:
+        return self._settle(spec, dialog, dialog.count, remaining, top)
+
+    def _settle(self, spec: Spec, dialog: Dialog | None, count: int, remaining: int, top: Top) -> tuple[int, int]:
+        """点了购买（或免费商品的卡片）之后：等结果、核对、记账。dialog=None：没有购买框，直接领取的。"""
+        rewarded = self._wait_result()
+        self.ctl.sleep(TOP_SETTLE)
+        after = self._read_top()
+        if not self._verify(spec, dialog, top, after, rewarded):
             return 0, remaining
         self._buys += 1
-        price = dialog.price or 0
-        self.r.shop_buys.append(stats.ShopBuy(spec.item.value, spec.name, dialog.count, spec.currency.value, price))
+        price = (dialog.price or 0) if dialog is not None else 0
+        self.r.shop_buys.append(stats.ShopBuy(spec.item.value, spec.name, count, spec.currency.value, price))
         if spec.currency is F:
             self.r.friendship_spent += price
-        self.log.info("✔ 买到 %s × %d（顶栏：%s）", spec.label, dialog.count, after)
+        self.log.info("✔ 买到 %s × %d（顶栏：%s）", spec.label, count, after)
         self.m._ok()
-        return dialog.count, remaining - dialog.count
+        return count, remaining - count
 
     def _check_dialog(self, spec: Spec, card: Card, d: Dialog, want: int, top: Top) -> str | None:
         """返回不能购买的原因；可以买返回 None。"""
@@ -429,7 +438,7 @@ class Shop:
             return f"不够付（持有 {held}）"
         return None
 
-    def _verify(self, spec: Spec, d: Dialog, before: Top, after: Top, rewarded: bool) -> bool:
+    def _verify(self, spec: Spec, d: Dialog | None, before: Top, after: Top, rewarded: bool) -> bool:
         """买完核对顶栏：天空石不变；付款货币正好减少总价（免费的要看到获得奖励）。返回买成没有。
 
         天空石变了、扣的数不对立即停止整个任务；没扣钱（点击被吞）算这次失败。
@@ -446,7 +455,7 @@ class Shop:
         if b is None or a is None:
             raise ShopAnomaly(f"买{spec.label}后{page.CURRENCY_LABELS[spec.currency]}读不出（{before} → {after}）")
         spent = b - a
-        price = d.price or 0
+        price = (d.price or 0) if d is not None else 0
         low = price - (ENERGY_REGEN if spec.currency is E else 0)
         if low <= spent <= price:
             return True
@@ -455,9 +464,26 @@ class Shop:
             return False
         raise ShopAnomaly(f"买{spec.label}（总价 {price}）后{page.CURRENCY_LABELS[spec.currency]} {b} → {a}")
 
-    def _open_dialog(self, card: Card) -> Dialog | None:
-        self.ctl.tap_rect(card.tap_rect, delay=False)
-        return self.m._wait_for(lambda f: self._dialog_probe(f, settled=True), timeout=DIALOG_WAIT)
+    def _open_dialog(self, card: Card, *, claims: bool = False) -> Dialog | str | None:
+        """点卡片，等购买框。claims（免费商品）：没弹购买框、直接出现「获得奖励」时返回 CLAIMED。"""
+        ctl = self.ctl
+        ctl.tap_rect(card.tap_rect, delay=False)
+        t0 = time.monotonic()
+        deadline = t0 + DIALOG_WAIT
+        while True:
+            frame = ctl.screenshot()
+            state = ctl.detect(frame)
+            if state.popup == POPUP_NETWORK and time.monotonic() - t0 < NETWORK_WAIT:
+                # 重试会重发刚才的请求：接着等结果。只关网络框，不能把重试后弹出的「获得奖励」一起关掉
+                ctl.dismiss_popups(state=state, only=(POPUP_NETWORK,))
+                deadline = time.monotonic() + DIALOG_WAIT
+                continue
+            if claims and state.popup == POPUP_REWARD:
+                return CLAIMED
+            dialog = self._dialog_probe(frame, settled=True)
+            if dialog is not None or time.monotonic() >= deadline:
+                return dialog
+            ctl.sleep(POLL)
 
     def _dialog_probe(self, frame: np.ndarray, *, settled: bool = False) -> Dialog | None:
         state = self.ctl.detect(frame)

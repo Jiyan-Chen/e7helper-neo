@@ -17,7 +17,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from e7helper.core.geometry import Rect
+from e7helper.core.geometry import Rect, Scaler
 from e7helper.core.runtime import Controller
 from e7helper.core.scene import Dismiss, Popup, SceneDetector
 from e7helper.core.vision import Vision
@@ -26,6 +26,7 @@ POPUP_CHAT = "shop_chat"  # 聊天面板
 POPUP_CHANGE = "shop_chat_change"  # 「变更频道」框
 
 TITLE = Rect(895, 14, 190, 56)  # 聊天面板标题「★频道#69」/「骑士团频道」
+TITLE_DARK = 100  # 标题是白字（255）；背后被压暗的顶栏数字最亮只有 26，比这个暗的像素读数前抹掉
 TAB_CHANNEL = Rect(910, 78, 185, 50)  # 「频道」页签
 FIELD = Rect(948, 203, 326, 50)  # 「变更频道」框的输入框
 MAX_CHANNEL = 9999
@@ -54,7 +55,11 @@ def register(sc: SceneDetector) -> None:
 
 
 def read_title(vision: Vision, frame: np.ndarray) -> ChatTitle | None:
-    text = vision.ocr.read_line(frame, TITLE).text.replace(" ", "")
+    # 标题背后是压暗的顶栏：频道号位数少时会把后面的行动力「/360」一起读进来（B12d：「#7」读成「#750」）
+    clean = frame.copy()
+    patch = Scaler(frame.shape[1], frame.shape[0]).rect_to_device(TITLE).crop(clean)
+    patch[patch.max(axis=2) < TITLE_DARK] = 0
+    text = vision.ocr.read_line(clean, TITLE).text.replace(" ", "")
     if "骑士团" in text:
         return ChatTitle(True, None)
     m = _CHANNEL.search(text)

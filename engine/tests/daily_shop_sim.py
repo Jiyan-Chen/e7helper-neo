@@ -105,6 +105,10 @@ def default_pages() -> dict[str, list[SimCard]]:
     }
 
 
+NETWORK = "lobby_network_error"
+NETWORK_RETRY = Rect(748, 538, 104, 32)
+
+
 def _hit(r: Rect, x: int, y: int) -> bool:
     return r.x <= x < r.right and r.y <= y < r.bottom
 
@@ -121,7 +125,8 @@ class Purchase:
 class ShopSim(DailySim):
     def __init__(self, screen: str = "daily_lobby_ready", *, pages: dict[str, list[SimCard]] | None = None,
                  money: dict[Currency, int] | None = None, skystone: int = 15871, buy: str = "ok",
-                 skystone_leak: bool = False, overcharge: int = 0, reward: str = "free", **kw):
+                 skystone_leak: bool = False, overcharge: int = 0, reward: str = "free",
+                 free_dialog: bool = False, free_network: int = 0, **kw):
         super().__init__(screen, **kw)
         self.pages = pages or default_pages()
         self.money = {Currency.FRIENDSHIP: 185_729, Currency.ENERGY: 209, Currency.CRYSTAL: 5727,
@@ -131,11 +136,14 @@ class ShopSim(DailySim):
         self.skystone_leak = skystone_leak
         self.overcharge = overcharge
         self.reward = reward  # 哪些商品买完弹「获得奖励」："free"（只有免费商品，实测）/ "all" / "none"
+        self.free_dialog = free_dialog  # 免费商品：True = 先弹购买框（2026-10），False = 点卡片直接领取（2026-12-24）
+        self.free_network = free_network  # 点免费商品卡片后先弹几次「网络连接异常」，点重试才继续领取
         self.page = "general"
         self.offset: dict[str, int] = {k: 0 for k in self.pages}
         self.dialog: tuple[str, SimCard, int] | None = None  # (布局, 卡片, 选中数量)
         self.purchases: list[Purchase] = []
         self.dialogs_opened = 0
+        self.free_taps = 0  # 点免费商品卡片直接领取的次数
         self.cancels = 0
         self.max_taps = 0
 
@@ -201,7 +209,7 @@ class ShopSim(DailySim):
 
     def tap(self, x: int, y: int, duration: float = 0.05) -> None:
         s = self.screen
-        if s not in (FEATURED, REWARD, REWARD_FX) and s not in PAGE_SCREENS.values() and s not in DLG.values() \
+        if s not in (FEATURED, REWARD, REWARD_FX, NETWORK) and s not in PAGE_SCREENS.values() and s not in DLG.values() \
                 and not (s == "daily_lobby_ready"):
             return super().tap(x, y, duration)
         self.taps.append((x, y, duration))
@@ -219,6 +227,9 @@ class ShopSim(DailySim):
         elif s == REWARD:
             if _hit(REWARD_CLOSE, bx, by):
                 self._go(PAGE_SCREENS[self.page])
+        elif s == NETWORK:
+            if _hit(NETWORK_RETRY, bx, by):
+                self._claim(self.retry)
         elif s == FEATURED or s in PAGE_SCREENS.values():
             self._tap_page(bx, by)
 
@@ -256,6 +267,10 @@ class ShopSim(DailySim):
     def _open(self, c: SimCard) -> None:
         if c.sold or (c.left is not None and c.left <= 0):
             return  # 买完的卡片点了没反应
+        if c.currency is Currency.FREE and not self.free_dialog:
+            self.free_taps += 1
+            self._claim(c)
+            return
         self.dialogs_opened += 1
         if c.rising:
             layout = "rising"
@@ -265,6 +280,14 @@ class ShopSim(DailySim):
             layout = "free" if c.currency is Currency.FREE else "single"
         self.dialog = (layout, c, 1)
         self._go(DLG[layout])
+
+    def _claim(self, c: SimCard) -> None:
+        if self.free_network > 0:
+            self.free_network -= 1
+            self.retry = c
+            self._go(NETWORK)
+        else:
+            self._purchase(c, 1)
 
     def _tap_dialog(self, bx: int, by: int) -> None:
         layout, c, sel = self.dialog
