@@ -615,8 +615,8 @@ ROADMAP 里没有排定的下一块。可选的（开工前都先和用户确认
 - **B12d 没采到的模板**（10 个，见 `test_new_font.py` 的 `PENDING`）：带文字、多半已失效的是断网重试框 `common:popup/network_*`、竞技场战斗记录框 `daily:arena/record/*`、「照料」`daily:forest/care`。碰到这些界面时截图补采；采完从 `PENDING` 去掉、重跑 `tests/reskin.py`。
 - **图标并发下载偶发「拒绝访问」**：已在另一个会话里修（分支 `claude/goofy-albattani-94f0ce`），等用户审核。
 - **B14k 留下的一条**（审核时没定）：英雄数据更新时镜像被劫持返回 HTML 不换源（要先问用户在国内点「更新」时见没见过「下载的数据不是 JSON」）。另一条（先动概率的占位不排除已选 / 被预禁的英雄）B15 的 FX-05 已修。
-- **B15 先记着的两件**（用户 2026-12-24）：① CR02-C4：自定义流程点坐标前不等画面静止，可能误点到刚弹出的确认框；做 B12d 真机演练时看一眼确认框淡入多久，成立再修。② 视觉 / 场景 / 流程这一块（CR-02）当时 GPT 没读到文件，额度宽裕时补一轮评审（先修好 Codex 沙箱，见下一条）。
-- **Codex 沙箱又起不来命令了（2026-12-24）**：`~/.codex/.sandbox/` 日志报 `protected Core registration is missing or out of date`，评审者只能看 diff、跑不了测试。要用户在 Codex Desktop 里重新配置一次沙箱。
+- **B15 先记着的两件**（用户 2026-12-24）：① CR02-C4：自定义流程点坐标前不等画面静止，可能误点到刚弹出的确认框；做 B12d 真机演练时看一眼确认框淡入多久，成立再修。② 视觉 / 场景 / 流程这一块（CR-02）当时 GPT 没读到文件，额度宽裕时补一轮评审（沙箱已修好，见下一条）。
+- **Codex 沙箱起不来命令：已修好（2026-12-24）**。报错是 `app runtime provisioning service is unavailable` / `protected Core registration is missing or out of date`，沙箱本身没坏：Claude 会话里混进了 Codex 桌面版的 `CODEX_*` 变量（如 `CODEX_POWERSHELL_PATH`）和 PATH 目录，命令行版因此去用桌面版自带的 pwsh。`ask-codex.sh` 现在启动 codex 前会清掉它们；实测评审沙箱里 vitest 和 pytest 都能跑。
 - **`opus-implementer` / `sonnet-implementer` 的隔离 worktree 可能建不起来**：会话 worktree 目录的所有者是 Administrators 时会报「git identity could not be verified」。FX-11 的办法是派普通子代理，限定在它留下的 worktree 里改。FX-11 的 worktree `agent-a3dd45eecfec74bb5` 已合并，可以清理。
 - **FX-06 没在真机跑过**（书签刷取、重复刷关的修复）：和 B12d 真机演练一起做。
 - **B14f RTA：画面识别**：见下面「之后：B14f」；什么时候开工等用户说，开工时先问拆法。
