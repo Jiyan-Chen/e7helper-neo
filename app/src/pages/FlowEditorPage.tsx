@@ -9,6 +9,7 @@ import { confirmDialog } from "@/components/ui/Confirm";
 import { Ornament } from "@/components/ui/Ornament";
 import { toast } from "@/components/ui/Toast";
 import { ApiError, api, errorMessage } from "@/lib/api";
+import { useCloseGuard } from "@/lib/closeGuard";
 import {
   FLOW_MODULE, type Flow, type ListAddr, type Step, duplicateStep, findStep, forEachStep, insertStep, localProblems,
   locateError, moveStep, newFlow, newStep, numbering, removeStep, stepRefs, updateStep, zhMessage, countSteps,
@@ -44,6 +45,7 @@ export function FlowEditorPage() {
     void confirmDialog("有没保存的修改", "离开这个页面会丢掉刚才的修改。", "不保存，离开", true).then((ok) =>
       ok ? blocker.proceed() : blocker.reset());
   }, [blocker]);
+  useCloseGuard(dirty);
 
   const status = useEngine((s) => s.status);
   const flowStep = useEngine((s) => s.flowStep);
