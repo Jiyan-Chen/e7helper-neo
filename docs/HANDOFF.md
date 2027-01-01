@@ -1,6 +1,6 @@
 # HANDOFF
 
-> 新会话从这里读起。上次更新：2026-12-24（**B15 全量代码评审和修复：✅ 已通过**，10 个修复 PR（#4–#13）已合进 main，记录见 [reviews/B15.md](reviews/B15.md)；**B12d 新字体重采模板：✅ 已通过**，PR #14 已合并。**没有排定的下一块**，见「下一块」）
+> 新会话从这里读起。上次更新：2027-01-01（**FX-12 书签刷取的历史实时更新、运行中改设置：✅ 已通过**，PR 等用户合并，记录见 [reviews/FX-12.md](reviews/FX-12.md)；**B15 全量代码评审和修复：✅ 已通过**，10 个修复 PR（#4–#13）已合进 main，记录见 [reviews/B15.md](reviews/B15.md)；**B12d 新字体重采模板：✅ 已通过**，PR #14 已合并。**没有排定的下一块**，见「下一块」）
 
 ## 当前进度
 - **B01 骨架 + 模块契约 + MuMu 设备层**：✅ 已通过，记录见 [reviews/B01.md](reviews/B01.md)。
@@ -120,6 +120,7 @@
   - 12-08 按 8 块发起的第一轮中途失败、作废；12-14 重新分成 10 块（CR-01 ~ CR-10，加上了 RTA 推荐、RTA 训练、CLI / 打包）。GPT-6.3 Astra 评审 + Claude 核实共 110 条：修 48、不修 61、待核实 1，没有 critical，现有随包模型 / priors / 速度表没有算错。
   - 修复分 FX-01 ~ FX-10，PR #4–#13 都已合并。玩家能感觉到的：MuMu 重启后自动重连、急停清空排队、引擎重启后界面自动连回、托管上限按整次任务累计、日常的森林倒计时 / 商店重试 / 邮件自动排序。
   - 审核时用户把 CR10-16（流程编辑器没保存就关窗口会丢修改）改判为修，已修好（FX-11，`0d0d6a0`：有没保存的修改时关窗口先弹确认框）；另外两件先记着，见「下一块」。
+- **FX-12 书签刷取：历史实时更新、运行中改设置**：✅ 已通过（2027-01-01），记录见 [reviews/FX-12.md](reviews/FX-12.md)。用户试用 0.4.0-beta.4 时提的两条。进度放内存快照 `SecretShopModule._live`；`TaskModule.on_config_changed(changes)` 是新的可选方法，`Engine.save_config` 只把改动的字段交给正在跑的任务（计划启动的也算）。日常收取、重复刷关运行中改设置仍要下次启动才生效，要做的话实现这个方法就行。
 
 ## 已有能力
 ### 设备（B01）
@@ -287,6 +288,7 @@
 ### 打包（B10，详见 architecture.md「打包发布」和 reviews/B10.md）
 - `cd engine && python -m uv run --group build python packaging/build.py`：检查 5 处版本号 → PyInstaller onedir → 冒烟测试（不碰设备）。产物 `engine/dist/e7engine/` 约 272MB、352 个文件。
 - `cd app && pnpm bundle`（= `tauri build --config src-tauri/tauri.bundle.conf.json`）：安装包 `app/src-tauri/target/release/bundle/nsis/第七史诗助手_<版本>_x64-setup.exe`，约 96MB。
+- **本地打过、没有发布的 0.4.0-beta.5**（2027-01-01，给用户试用）：代码里的版本号已经是 beta.5，没有标签，GitHub 上最新的仍是 beta.3；beta.4 也只在本地打过。下次发版用新的版本号。打包时会话环境里有 HTTP 代理、`no_proxy` 是空的，`build.py` 的冒烟测试访问 127.0.0.1 会走代理报 502（表现为「serve 60 秒内没有就绪」），先设 `NO_PROXY=127.0.0.1,localhost` 和 `no_proxy` 再跑。全局 `python` 现在是 3.14、里面没有 uv，用 `C:/Users/jiyan/AppData/Local/Programs/Python/Python313/python.exe -m uv`。
 - **当前发布 0.3.0（正式版）+ 0.4.0-beta.3（测试版）**（GitHub Releases）：
   - 测试版 0.4.0-beta.3（2026-12-08，B14i2 之后，发版前的代码评审见「当前进度」）：带 B14j1–B14j3 / B14i1 / B14i2（新随包模型 289 名含茉萝 / 优芬妮 / 赛西莉亚、后禁按阵容预测、新英雄的速度表、priors 补采、e7.wiki v2 接口）。版本号提交 `b4c2e16`、标签 `v0.4.0-beta.3`，GitHub 预发布（0.3.0 仍是 Latest）。引擎 277 MiB（build.py 报 291 MB）、2647 个文件，冒烟测试全过（advise 1215 ms、preban 1201 ms，RTA 模型 parity 通过，随包英雄 392 名）；安装包 111.68 MiB，SHA256 `beb2c682c23b4656f84e49a772b6b4d16dd9528b6d7ebad6926eee93cc1f82c5`。直接跑 `target/release/e7helper.exe`（临时数据目录、`--no-connect --paused`，脚本 `.ai/release/launch-check.ps1`）：5.5 秒拉起随包引擎，版本 0.4.0-beta.3、`features.rta = true`、模型 289 名、后禁头有、默认英雄池 60 名含赛西莉亚 / 优芬妮；关窗口后引擎退出。
   - **`bump_version.py` 的 `uv lock` 这次失败了**（全局 Python 跑也一样）：锁着的 `opencv-python-headless 5.0.0.93`（B02 起）在镜像上只有源码包，版本号一变 uv 就要重算它的元数据，构建环境装到的新版 scikit-build 没有 `skbuild.cmaker.CMaker`，构建失败；`--offline` 也一样。和以前几次一样 `uv.lock` 只需要改 `e7helper` 的版本那一行（`0.4.0b2` → `0.4.0b3`），手改后 `uv lock --check` 通过、`uv run` 正常；`cargo update --workspace --offline` 单独跑。以后发版照这个做，或者哪天把 opencv 升到有 wheel 的版本。
@@ -618,7 +620,8 @@ ROADMAP 里没有排定的下一块。可选的（开工前都先和用户确认
 - **B15 先记着的两件**（用户 2026-12-24）：① CR02-C4：自定义流程点坐标前不等画面静止，可能误点到刚弹出的确认框；做 B12d 真机演练时看一眼确认框淡入多久，成立再修。② 视觉 / 场景 / 流程这一块（CR-02）当时 GPT 没读到文件，额度宽裕时补一轮评审（沙箱已修好，见下一条）。
 - **Codex 沙箱起不来命令：已修好（2026-12-24）**。报错是 `app runtime provisioning service is unavailable` / `protected Core registration is missing or out of date`，沙箱本身没坏：Claude 会话里混进了 Codex 桌面版的 `CODEX_*` 变量（如 `CODEX_POWERSHELL_PATH`）和 PATH 目录，命令行版因此去用桌面版自带的 pwsh。`ask-codex.sh` 现在启动 codex 前会清掉它们；实测评审沙箱里 vitest 和 pytest 都能跑。
 - **`opus-implementer` / `sonnet-implementer` 的隔离 worktree 可能建不起来**：会话 worktree 目录的所有者是 Administrators 时会报「git identity could not be verified」。FX-11 的办法是派普通子代理，限定在它留下的 worktree 里改。FX-11 的 worktree `agent-a3dd45eecfec74bb5` 已合并，可以清理。
-- **FX-06 没在真机跑过**（书签刷取、重复刷关的修复）：和 B12d 真机演练一起做。
+- **FX-06、FX-12 没在真机跑过**（书签刷取、重复刷关的修复；刷取途中加选商品）：和 B12d 真机演练一起做，或者由用户试用 0.4.0-beta.5 确认。
+- **`test_capture_api.py` 单独跑会失败 4 条**（FX-12 打包时发现）：`tests/reskin.py` 要读模板，而这个文件把 `ASSETS_DIR` 换成了空目录，靠前面的测试先填好缓存才通过。只影响测试。
 - **B14f RTA：画面识别**：见下面「之后：B14f」；什么时候开工等用户说，开工时先问拆法。
 - **ss22 重训**：ss22 按前几季的间隔约 12 月中开（没核实）。开赛、新英雄养成后照「重训流程」做；**要不要采国际服每次先问用户**（`engine/tools/rta_crawl_shards.ps1`）。B14i2 起重训后多跑一个 `tools/rta_ban_mix.py`；顺带用 B14j3 的 `calib.py` 量一次尾部，记下数字就行（用户定不做尾部校准）。
 - **B14d2**（站位 / 快速分析 / 英雄统计）：等 ss22 数据重采后再做（用户意见）。

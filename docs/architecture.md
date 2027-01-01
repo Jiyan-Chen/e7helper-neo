@@ -49,6 +49,7 @@ class Module(ABC):
 
 class TaskModule(Module):      def run(self) -> None              # 会操作游戏；用 self.ctl 操作
     @classmethod next_due(config, data_dir, last_success) -> datetime | None  # 可选（B08）：「按模块时间」调度
+    def on_config_changed(self, changes) -> None  # 可选（FX-12）：运行中保存了新设置，只给改动的字段；在 API 线程里调用，默认不理会
 class AssistantModule(Module): def on_frame(self, frame) -> None  # 只读帧，不得点击
 ```
 `ModuleContext` 提供：`device`、`logger`、`assets_dir`、`data_dir`、`stop_event`、`extras`、`vision`（B02）、`events`、`controller`（B03）。后续块只会追加字段（storage、data），不会修改已有字段。模块里用 `self.vision` / `self.ctl` / `self.events` 取对应能力（未设置时报错）。
@@ -511,6 +512,7 @@ pnpm bundle                                                       # = tauri buil
 | `stats.py` | `data_dir/history.jsonl`（每次运行一行，含 dry-run、`max_misses`、`channel_switches`）、`stats.json`（实跑累计，含换频道次数）；B12c：`load_history` / `report`（实跑记录按天汇总 + 每次运行明细，中断原因换成「手动停止」等），给 `GET /api/modules/secret_shop/report?runs=500` 用 |
 
 - **刷取历史**（B12c，GUI `src/modules/secret_shop/ShopHistory.tsx`，数据和汇总在 `report.ts`）：书签刷取页底部代替「最近运行」。时间范围 近 7 天 / 近 30 天 / 全部（记在 localStorage）；商品卡（出了几次、共几个、平均刷几次出一次 = 页数 ÷ 次数）、刷新次数 / 天空石 / 金币 / 运行次数；每天刷新次数柱状图（「全部」跨度超过 45 天按周），柱子上方标出买到的书签 / 奖牌，悬停看明细；每次运行列表（默认 6 条，可展开）。dry-run 的记录不算。原「统计」页 B12c 删掉了，引擎的 `GET /api/modules/{id}/stats` 留着。
+- **运行中**（FX-12）：实跑的进度是内存里的快照 `SecretShopModule._live`（不写文件，结束时先清掉再写 `history.jsonl`），每刷完一页、买到、刷新、换频道后更新并发 `Topic.STATS`，`/report` 把它和历史记录一起汇总，`ended` 为 `null` 的就是进行中的这次。页面上改了 `items` / `max_refreshes` / `stop_after_misses` / `channel_after_misses`（`LIVE_FIELDS`）时，`Engine.save_config` 把改动的字段交给正在跑的任务（手动和计划启动的都算，计划保存的设置不变），扫完当前页就换上。
 - 「没出」= 这一页（进店时的列表 + 每次刷新后）没有任何选中的商品，买没买到都不算没出；出了就清零。连续 N 页没出就停止（不再刷新）；连续页数是 M 的倍数时换一次频道。
 - 换频道失败（界面没出现、数字没输进去、标题没变）只记一次失败，关掉聊天接着刷。
 
