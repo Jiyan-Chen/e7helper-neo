@@ -12,17 +12,25 @@ B12：连续几页没出选中的商品就停止，或者换一个世界频道�
 - 刷新没看到扣费时列表还是这一页：不重扫，再刷之前先重读顶栏，扣费晚到了就算作这次刷新成功。
 - dry_run（默认开启）只识别和决策，不点购买和刷新；probe_dialogs 时打开确认框核对内容后点取消。
 
+运行中（FX-12）：
+- 实跑的进度放在内存里（`_live`），刷取历史随时能看到；结束时才写文件。
+- 页面上改了设置（LIVE_FIELDS 这四项），扫完当前页就换上：要不要再刷新、下一页买什么都按新设置。
+
 效率（B04 审核时优化）：不用整屏静止判定，而是等列表区域停稳；点确认后轮询顶栏读数，变了就继续；
 顶栏读数在每次核对后复用为下一次操作的「操作前」读数。
 """
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable
+from dataclasses import asdict
+from typing import Any, ClassVar
 
 import numpy as np
 
+from e7helper.core.events import Topic
 from e7helper.core.geometry import Rect, Scaler
 from e7helper.core.runtime.stuck import thumb_diff, thumbnail
 from e7helper.core.scene import Dismiss, Popup, SceneState
@@ -52,6 +60,7 @@ POPUP_GRACE = 1.0  # 确认框之类的弹窗先等它自己消失（淡出途�
 DIALOG_SETTLE = 0.15  # 确认框完全显示（按钮模板 max_diff 通过）后再稍等，避免点在动画末尾
 VERIFY_TIMEOUT = 6.0  # 点确认后等扣费读数变化的时间，超时按没扣费处理
 MAX_ATTEMPTS = 2  # 每页每个商品最多尝试购买的次数
+LIVE_FIELDS = ("items", "max_refreshes", "stop_after_misses", "channel_after_misses")  # 运行中改了会生效的设置
 
 
 class StopShop(Exception):
@@ -72,8 +81,12 @@ class SecretShopModule(TaskModule):
     name = "书签刷取"
     description = "刷新秘密商店，买誓约书签、神秘奖牌和友情点数"
     config_model = SecretShopConfig
+    # 正在进行的实跑的统计快照（没有为 None）。任务线程整体替换、发布后不再修改，API 线程只读
+    _live: ClassVar[dict | None] = None
 
     def setup(self) -> None:
+        self._pending: dict[str, Any] = {}  # 运行中改了、还没换上的设置
+        self._pending_lock = threading.Lock()
         if self.ctx.controller is None:
             return
         scenes = self.ctl.scenes
@@ -98,7 +111,9 @@ class SecretShopModule(TaskModule):
 
         @router.get("/report", summary="刷取历史：实跑记录按天汇总 + 每次运行的明细（新的在前），dry-run 不算")
         def get_report(runs: int = Query(500, ge=0, le=5000)) -> dict:
-            return stats.report(stats.load_history(module_data_dir(cls.id)), runs_limit=runs)
+            records = stats.load_history(module_data_dir(cls.id))
+            live = cls._live  # 在读文件之后取：任务刚好在这时结束，也不会把同一次运行算两遍
+            return stats.report([*records, live] if live else records, runs_limit=runs)
 
         return router
 
@@ -115,15 +130,15 @@ class SecretShopModule(TaskModule):
         self._unconfirmed: Resources | None = None  # 上次点了刷新确认、但没看到扣费时的「操作前」读数
         self.targets = cfg.buy_targets()
         mode = "dry-run（不点购买和刷新）" if cfg.dry_run else "实跑"
-        self.log.info("书签刷取：%s；买 %s；最多刷新 %d 次；连续 %s 次没出就停止，%s 次没出就换频道",
-                      mode, "、".join(_target_str(t) for t in self.targets) or "（什么都没选）", cfg.max_refreshes,
-                      cfg.stop_after_misses or "-", cfg.channel_after_misses or "-")
+        self.log.info("书签刷取：%s；%s", mode, self._plan())
         try:
+            self._publish_live()
             self._enter()
             res = self._resources()
             self.run_stats.skystone_start, self.run_stats.gold_start = res.skystone, res.gold
             self.log.info("开始：%s", res)
             while True:
+                self._apply_changes()
                 self._scan_page()
                 self._after_page()
                 while not self._refresh():
@@ -141,8 +156,38 @@ class SecretShopModule(TaskModule):
             if self._last_res is not None:
                 r.skystone_end, r.gold_end = self._last_res.skystone, self._last_res.gold
             r.ended = stats.now()
+            type(self)._live = None  # 先清掉再写文件，同一次运行不会算两遍
             stats.save(self.ctx.data_dir, r)
             self.log.info("统计：%s", r.summary())
+
+    def _plan(self) -> str:
+        cfg: SecretShopConfig = self.config
+        return (f"买 {'、'.join(_target_str(t) for t in self.targets) or '（什么都没选）'}；最多刷新 {cfg.max_refreshes} 次；"
+                f"连续 {cfg.stop_after_misses or '-'} 次没出就停止，{cfg.channel_after_misses or '-'} 次没出就换频道")
+
+    def _publish_live(self) -> None:
+        """更新刷取历史里「进行中」的这一条，并通知页面重新读。演练不算。"""
+        if self.run_stats.dry_run:
+            return
+        type(self)._live = asdict(self.run_stats)
+        if self.ctx.events is not None:
+            self.ctx.events.publish(Topic.STATS, {"module": self.id})
+
+    def on_config_changed(self, changes: dict[str, Any]) -> None:
+        with self._pending_lock:
+            self._pending.update({k: v for k, v in changes.items() if k in LIVE_FIELDS})
+
+    def _apply_changes(self) -> None:
+        """换上运行中改的设置。只在一页开始扫描前、扫完准备刷新时调用，不在扫描途中换，同一页前后标准一致。"""
+        with self._pending_lock:
+            changes, self._pending = self._pending, {}
+        if not changes:
+            return
+        if "items" in changes:
+            changes["targets"] = None  # 启动时直接指定过商品的，也以新选的为准
+        self.config = self.config.model_copy(update=changes)
+        self.targets = self.config.buy_targets()
+        self.log.info("设置已更新：%s", self._plan())
 
     def _enter(self) -> None:
         ctl = self.ctl
@@ -258,6 +303,7 @@ class SecretShopModule(TaskModule):
             self.run_stats.gold_spent += spent
             self.run_stats.purchases.append(stats.Purchase(target.name, item.price, self._page_index))
             self.log.info("  ✔ 买到 %s，金币 %s → %s", item.name, f"{before.gold:,}", f"{after.gold:,}")
+            self._publish_live()
             self._ok()
             return True
         if spent == 0:
@@ -273,6 +319,7 @@ class SecretShopModule(TaskModule):
         r = self.run_stats
         self._misses = 0 if self._hit else self._misses + 1
         r.max_misses = max(r.max_misses, self._misses)
+        self._publish_live()
         if not self._hit:
             self.log.info("这一页没出要买的商品（连续 %d 页）", self._misses)
             if cfg.stop_after_misses and self._misses >= cfg.stop_after_misses:
@@ -293,6 +340,7 @@ class SecretShopModule(TaskModule):
                 self.log.info("[dry-run] 已换回频道 #%d", old)
             else:
                 self.run_stats.channel_switches.append(stats.ChannelSwitch(old, new, self._page_index))
+                self._publish_live()
             self._ok()
         except ChannelError as e:
             self._fail(f"换频道失败：{e}")
@@ -304,6 +352,7 @@ class SecretShopModule(TaskModule):
 
     def _refresh(self) -> bool:
         """刷新一次。返回列表换没换：False 表示没刷新成，列表还是这一页。"""
+        self._apply_changes()  # 扫描途中改小了刷新次数就不再刷，改大了就接着刷
         cfg: SecretShopConfig = self.config
         r = self.run_stats
         if self._unconfirmed is not None and self._late_refresh():
@@ -372,6 +421,7 @@ class SecretShopModule(TaskModule):
         self._scrolled = False  # 游戏刷新后列表自动回到顶部
         self.log.info("✔ 刷新成功（%d/%d），天空石 %d → %d", r.refreshes, cfg.max_refreshes,
                       before.skystone, after.skystone)
+        self._publish_live()
         self._ok()
 
     def _open_refresh_dialog(self) -> SceneState | None:

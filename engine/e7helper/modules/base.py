@@ -147,6 +147,13 @@ class TaskModule(Module):
     def run(self) -> None:
         """执行任务。应定期检查 self.stopped 以响应急停。"""
 
+    def on_config_changed(self, changes: dict[str, Any]) -> None:
+        """可选（FX-12）：任务运行中，用户在页面上保存了这个模块的新设置。默认不理会，改动下次启动才生效。
+
+        changes 只有这次改动的字段（通过校验的值），没改的不给：计划启动的任务用的是计划自己的那份设置。
+        在 API 线程里调用，应尽快返回；run() 在任务线程里，两边共用的数据要加锁。
+        """
+
     @classmethod
     def next_due(cls, config: BaseModel, data_dir: Path, last_success: datetime | None) -> datetime | None:
         """可选（B08）：「按模块时间」的计划用它决定下一次运行时间（带时区）。
