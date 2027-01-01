@@ -389,8 +389,17 @@ class Engine:
         return cls.config_model()
 
     def save_config(self, cls: type[Module], data: dict) -> BaseModel:
+        """保存配置。这个模块的任务正在跑时（手动或计划启动的都算），把这次改动的字段交给它。"""
         cfg = self.validate_config(cls, data)
-        write_json_atomic(self.config_path(cls.id), cfg.model_dump(mode="json"))
+        old, new = self.load_config(cls).model_dump(mode="json"), cfg.model_dump(mode="json")
+        write_json_atomic(self.config_path(cls.id), new)
+        running = self._running
+        changes = {k: getattr(cfg, k) for k, v in new.items() if v != old.get(k)}
+        if changes and running is not None and running.record.module == cls.id:
+            try:
+                running.handle.module.on_config_changed(changes)
+            except Exception:
+                log.exception("%s 运行中更新设置出错", cls.id)
         return cfg
 
     def module_stats(self, cls: type[Module], limit: int = 20) -> dict:

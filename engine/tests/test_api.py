@@ -1,11 +1,12 @@
 """API 层：路由、鉴权、WebSocket（离线，GameSim 提供画面，假模块不点游戏）。"""
 
 import json
+from enum import StrEnum
 
 import cv2
 import numpy as np
 import pytest
-from api_fakes import FAKE_MODULES, EchoAssistant, QuickTask, make_engine, wait_for
+from api_fakes import FAKE_MODULES, EchoAssistant, QuickTask, SlowConfig, SlowTask, make_engine, wait_for
 from fastapi import APIRouter
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
@@ -449,6 +450,66 @@ def test_task_uses_saved_config_and_records_failure(client, engine):
     assert rec["status"] == "failed" and "故意失败" in rec["error"]
     assert client.get("/api/tasks/history?module=quick").json()[0]["status"] == "failed"
     assert client.get("/api/tasks/history?module=slow").json() == []
+
+
+class _Mode(StrEnum):
+    A = "a"
+    B = "b"
+
+
+class _LiveConfig(SlowConfig):
+    mode: _Mode = _Mode.A
+    count: int = 10
+
+
+class _LiveTask(SlowTask):
+    """记下运行中收到的设置改动。"""
+
+    id = "live"
+    name = "运行中收设置"
+    config_model = _LiveConfig
+    received: list = []
+
+    def on_config_changed(self, changes):
+        self.received.append(changes)
+        if changes.get("count") == 99:
+            raise RuntimeError("故意失败")
+
+
+@pytest.mark.parametrize("source", ["api", "schedule"])
+def test_running_task_receives_changed_settings(tmp_path, detector, source):
+    """运行中保存设置（FX-12）：手动和计划启动的任务都只收到改动的字段；别的模块、保存被拒绝、没有改动时收不到。"""
+    _LiveTask.received = []
+    engine = make_engine(tmp_path, detector, modules={**FAKE_MODULES, "live": _LiveTask})
+    sched = Scheduler(engine)
+    with _client(engine, scheduler=sched) as c:
+        wait_for(lambda: engine.runtime is not None)
+        url = "/api/modules/live/config"
+        saved = {"seconds": 20, "mode": "a", "count": 10}
+        assert c.put(url, json=saved).status_code == 200
+        assert _LiveTask.received == []  # 没在跑
+        if source == "api":
+            assert c.post("/api/tasks", json={"module": "live"}).status_code == 202
+        else:
+            sid = c.post("/api/schedules", json={"module": "live", "trigger": {"type": "daily", "at": "08:00"},
+                                                 "config": saved | {"count": 50}}).json()["id"]
+            sched.run_now(sid)
+
+        assert c.put(url, json=saved | {"mode": "b"}).status_code == 200
+        assert _LiveTask.received == [{"mode": _Mode.B}] and isinstance(_LiveTask.received[0]["mode"], _Mode)
+        assert c.put(url, json=saved | {"mode": "b"}).status_code == 200  # 没有改动
+        assert c.put(url, json=saved | {"count": "abc"}).status_code == 422
+        assert c.put("/api/modules/slow/config", json={"seconds": 3}).status_code == 200  # 别的模块
+        assert len(_LiveTask.received) == 1
+        r = c.put(url, json=saved | {"mode": "b", "count": 99})  # 模块处理时出错：设置照样保存
+        assert r.status_code == 200 and c.get(url).json()["count"] == 99
+        assert _LiveTask.received[1:] == [{"count": 99}]
+        if source == "schedule":
+            assert sched.get(sid)["config"] == {"seconds": 20.0, "mode": "a", "count": 50}
+        c.post("/api/tasks/stop")
+        assert engine.wait_task(5)["status"] == "stopped"
+        assert c.put(url, json=saved).status_code == 200
+        assert len(_LiveTask.received) == 2  # 任务结束后不再收到
 
 
 def test_task_errors(client):
