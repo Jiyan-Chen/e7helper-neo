@@ -240,6 +240,7 @@ function RunList({ runs }: { runs: ShopRun[] }) {
 }
 
 function RunRow({ run: r }: { run: ShopRun }) {
+  const reason = r.ended === null ? "进行中" : r.stop_reason;
   return (
     <div className="flex items-center gap-3 border-t border-white/6 py-1.5 first:border-t-0">
       <span className="w-[92px] flex-none text-muted">{dayTime(r.started)}</span>
@@ -250,7 +251,7 @@ function RunRow({ run: r }: { run: ShopRun }) {
           {r.gold_spent > 0 && <><span className="text-muted"> · 金币 </span><b className="num">{wan(r.gold_spent)}</b></>}
           {r.channel_switches > 0 && <span className="text-muted"> · 换频道 {r.channel_switches} 次</span>}
         </div>
-        {r.stop_reason && <div className="truncate text-xs text-faint" title={r.stop_reason}>{r.stop_reason}</div>}
+        {reason && <div className="truncate text-xs text-faint" title={reason}>{reason}</div>}
       </div>
       <div className="flex flex-none items-center gap-2.5">
         {ordered(r.bought).map(([name, n]) => {

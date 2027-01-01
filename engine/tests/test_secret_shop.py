@@ -10,10 +10,14 @@ from game_sim import DANGER, load_fixture
 from pydantic import ValidationError
 from shop_sim import BUY_PRICE, ShopSim
 
+from e7helper.api import Engine, Scheduler
+from e7helper.api.scheduler import ScheduleSpec
+from e7helper.core.events import Topic
 from e7helper.core.runtime import Humanize, Runtime, TaskStatus
 from e7helper.core.scene import default_detector
 from e7helper.core.vision import Vision
 from e7helper.modules.secret_shop import SecretShopConfig, SecretShopModule, Target, page, stats
+from e7helper.modules.secret_shop.config import Item
 from e7helper.modules.secret_shop.page import Resources, ShopItem, decide, match_target, name_matches, near_miss
 
 LIST_A_TOP = ["橄榄石龙", "铁血剑兵", "友情点数", "风云风獬兽"]
@@ -285,11 +289,13 @@ def _fast_waits(monkeypatch):
 NOTHING = [{"name": "不存在的商品"}]  # 每页都「没出」
 
 
-def _run(sim, tmp_path, monkeypatch=None, *, patch_resources=True, timeout=120, **cfg):
+def _run(sim, tmp_path, monkeypatch=None, *, patch_resources=True, timeout=120, on_stats=None, **cfg):
     if patch_resources:
         monkeypatch.setattr(SecretShopModule, "_read_resources", lambda self, frame: sim.resources())
     with Runtime(sim, scenes=default_detector(), humanize=Humanize.off(), debug_root=tmp_path / "debug",
                  seed=1) as rt:
+        if on_stats is not None:
+            rt.bus.subscribe(Topic.STATS, on_stats)
         result = rt.run_task(SecretShopModule, SecretShopConfig(**cfg), timeout=timeout)
     return result
 
@@ -723,3 +729,172 @@ def test_live_run_shows_in_report(tmp_path, monkeypatch):
     run = rep["runs"][0]
     assert (run["refreshes"], run["skystone_spent"], run["bought"]) == (3, 9, {"灿烂精髓长袍": 2})
     assert [d["refreshes"] for d in rep["days"]] == [3]
+
+
+# ---------------------------------------------------------------- 运行中：历史实时更新、改设置（FX-12）
+
+
+def _report():
+    """走模块自己的 /report 路由。"""
+    return next(r for r in SecretShopModule.routes().routes if r.path == "/report").endpoint(runs=500)
+
+
+def _after(monkeypatch, method, fn):
+    """模块的 method 每次执行完后，在任务线程里调 fn(模块)。"""
+    orig = getattr(SecretShopModule, method)
+
+    def wrapper(self, *args, **kwargs):
+        result = orig(self, *args, **kwargs)
+        fn(self)
+        return result
+
+    monkeypatch.setattr(SecretShopModule, method, wrapper)
+
+
+def _fake_buy(monkeypatch):
+    """模拟器只有灿烂精髓长袍的确认框截图：买别的商品时直接记成买到。"""
+    def buy(self, item, target, before):
+        self.run_stats.purchases.append(stats.Purchase(target.name, item.price, self._page_index))
+        return True
+
+    monkeypatch.setattr(SecretShopModule, "_buy", buy)
+
+
+def _bought(tmp_path):
+    return [(p["name"], p["page"]) for p in _history(tmp_path)[-1]["purchases"]]
+
+
+def test_report_updates_while_running(tmp_path, monkeypatch):
+    """实跑一开始 /report 就有这次运行，每刷完一页、每买到一件就更新；结束后只剩一条。演练不出现。"""
+    target = [{"name": "灿烂精髓长袍", "price": BUY_PRICE}]
+    during = []
+    _after(monkeypatch, "_after_page", lambda m: during.append(_report()["run_count"]))
+    events, seen = [], []
+
+    def on_stats(event):
+        events.append(event.data)
+        seen.append(_report())
+
+    assert _run(ShopSim("shop", first_list="B"), tmp_path, monkeypatch, on_stats=on_stats, targets=target).ok
+    assert during == [0] and events == []  # 演练
+
+    sim = ShopSim("shop", first_list="B", confirm="ok")
+    assert _run(sim, tmp_path, monkeypatch, on_stats=on_stats, dry_run=False, max_refreshes=3, targets=target).ok
+    assert during == [0, 1, 1, 1, 1]
+    assert all(e == {"module": "secret_shop"} for e in events)
+    assert all(rep["run_count"] == 1 and rep["runs"][0]["ended"] is None for rep in seen)
+    # 开始；第 0 页买到、扫完；刷新 1、扫完；刷新 2、买到、扫完；刷新 3、扫完
+    runs = [rep["runs"][0] for rep in seen]
+    assert [r["refreshes"] for r in runs] == [0, 0, 0, 1, 1, 2, 2, 2, 3, 3]
+    assert [r["bought"].get("灿烂精髓长袍", 0) for r in runs] == [0, 1, 1, 1, 1, 1, 2, 2, 2, 2]
+    rep = _report()
+    assert rep["run_count"] == 1 and rep["runs"][0]["ended"]
+    assert [(d["runs"], d["refreshes"], d["bought"]) for d in rep["days"]] == [(1, 3, {"灿烂精髓长袍": 2})]
+
+
+def test_report_updates_after_channel_switch(tmp_path, monkeypatch):
+    seen = []
+    result = _run(ShopSim(confirm="ok"), tmp_path, monkeypatch, dry_run=False, max_refreshes=1, channel_after_misses=2,
+                  on_stats=lambda e: seen.append(_report()["runs"][0]["channel_switches"]), targets=NOTHING)
+    assert result.ok, result.error
+    assert seen[-2:] == [0, 1]
+
+
+@pytest.mark.parametrize("how", ["failed", "stopped"])
+def test_live_snapshot_cleared_after_abort(tmp_path, monkeypatch, how):
+    """任务报错、急停后，不留下「进行中」的记录。"""
+    during = []
+    _after(monkeypatch, "_after_page", lambda m: during.append(_report()["run_count"]))
+    if how == "stopped":
+        _after(monkeypatch, "_after_page", lambda m: m.ctl.signal.abort(TaskStatus.STOPPED))
+    sim = ShopSim("shop", first_list="A", confirm="double" if how == "failed" else "ok")
+    result = _run(sim, tmp_path, monkeypatch, dry_run=False, max_refreshes=3, targets=NOTHING)
+    assert result.status.value == how
+    assert during == [1]
+    rep = _report()
+    assert rep["run_count"] == 1 and rep["runs"][0]["ended"] and SecretShopModule._live is None
+
+
+@pytest.mark.parametrize("start", [{"items": ["covenant"]}, {"targets": NOTHING}])
+def test_item_added_while_running(tmp_path, monkeypatch, caplog, start):
+    """第 0 页扫到一半时加上友情点数（两份列表都有）：这一页不换标准，从下一页起买。别的字段保持启动时的值。"""
+    _fake_buy(monkeypatch)
+    added = []
+
+    def add(module):
+        if not added:
+            added.append(module)
+            module.on_config_changed({"items": [Item.COVENANT, Item.FRIENDSHIP], "dry_run": True, "gold_floor": 10**9})
+
+    _after(monkeypatch, "_scroll", add)
+    with caplog.at_level("INFO"):
+        result = _run(ShopSim("lobby", first_list="B", confirm="ok"), tmp_path, monkeypatch, dry_run=False,
+                      max_refreshes=2, **start)
+    assert result.ok, result.error
+    assert _bought(tmp_path) == [("友情点数", 1), ("友情点数", 2)]
+    assert added[0].config.dry_run is False and added[0].config.gold_floor == 0
+    assert caplog.text.count("设置已更新") == 1
+    assert "设置已更新：买 誓约书签(184,000)、友情点数(18,000)；最多刷新 2 次" in caplog.text
+
+
+@pytest.mark.parametrize(("old", "new", "at", "refreshes"), [(5, 1, 2, 2), (1, 3, 1, 3)])
+def test_max_refreshes_changed_while_scanning(tmp_path, monkeypatch, caplog, old, new, at, refreshes):
+    """刷了 at 次、正在扫描时改刷新次数：改小了，扫完这一页就停，不再多刷一次；最后一页改大了，接着刷。
+    无关的字段不写日志。"""
+    changed = []
+
+    def change(module):
+        if module.run_stats.refreshes == at and not changed:
+            changed.append(module)
+            module.on_config_changed({"max_refreshes": new})
+        elif not changed:
+            module.on_config_changed({"max_failures": 5})
+
+    _after(monkeypatch, "_scroll", change)
+    sim = ShopSim("shop", first_list="A", confirm="ok")
+    with caplog.at_level("INFO"):
+        result = _run(sim, tmp_path, monkeypatch, dry_run=False, max_refreshes=old, targets=NOTHING)
+    assert result.ok, result.error
+    run = _history(tmp_path)[-1]
+    assert (run["refreshes"], run["skystone_spent"], run["pages"]) == (refreshes, refreshes * 3, refreshes + 1)
+    assert run["stop_reason"] == f"达到最多刷新次数 {new}" and sim.skystone == 1000 - refreshes * 3
+    assert caplog.text.count("设置已更新") == 1
+
+
+def test_scheduled_run_takes_only_changed_settings(tmp_path, monkeypatch):
+    """计划启动的任务（刷新 50 次），页面（刷新 10 次）上先加友情点数、再改「没出就停」，任务还没翻页：
+    两次改动都生效，刷新次数仍是 50，计划保存的设置不变。"""
+    _fake_buy(monkeypatch)
+    sim = ShopSim("shop", first_list="B", confirm="ok")
+    monkeypatch.setattr(SecretShopModule, "_read_resources", lambda self, frame: sim.resources())
+    page_cfg = {"items": ["covenant"], "max_refreshes": 10, "dry_run": False}
+    engine = Engine(modules={"secret_shop": SecretShopModule}, device_factory=lambda index: sim,
+                    runtime_kwargs={"humanize": Humanize.off(), "debug_root": tmp_path / "debug", "seed": 1})
+    configs = []
+
+    def save(module):
+        n = module.run_stats.refreshes
+        if n == 1:
+            engine.save_config(SecretShopModule, page_cfg | {"items": ["covenant", "friendship"]})
+            engine.save_config(SecretShopModule, page_cfg | {"items": ["covenant", "friendship"], "stop_after_misses": 7})
+        elif n == 2:
+            configs.append(module.config)
+            module.ctl.signal.abort(TaskStatus.STOPPED)
+
+    _after(monkeypatch, "_refreshed", save)
+    try:
+        engine.save_config(SecretShopModule, page_cfg)
+        sched = Scheduler(engine)
+        sid = sched.create(ScheduleSpec(module="secret_shop", trigger={"type": "daily", "at": "08:00"},
+                                        config=page_cfg | {"max_refreshes": 50}))["id"]
+        before = sched.get(sid)["config"]
+        sched.run_now(sid)
+        rec = engine.wait_task(60)
+        assert rec["status"] == "stopped" and rec["source"] == f"schedule:{sid}"
+        assert _bought(tmp_path) == [("友情点数", 1)]
+        cfg = configs[0]
+        assert (cfg.items, cfg.stop_after_misses) == ([Item.COVENANT, Item.FRIENDSHIP], 7)
+        assert cfg.max_refreshes == 50
+        assert sched.get(sid)["config"] == before and before["max_refreshes"] == 50 and before["items"] == ["covenant"]
+    finally:
+        engine.close()
